@@ -7,3 +7,22 @@ Thumbs.db
 
 # 本地临时产物
 .scratch/*/tmp/
+
+# 工具与 IDE 的本地状态
+.workbuddy/
+.claude/settings.local.json
+.idea/
+.vscode/
+
+# 依赖与构建
+dist/
+build/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 语音 / 视频素材，体积大，不进版本库
+assets/media/
+*.wav
+*.mp3
