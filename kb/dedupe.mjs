@@ -90,5 +90,5 @@ export function diffSections(prevSections, nextSections) {
   }
 
   const removed = prevSections.filter((s) => !matchedOld.has(`${s.section_id}@${s.doc_version}`));
-  return { reused, changed: added, added, removed };
+  return { reused, added, removed };
 }

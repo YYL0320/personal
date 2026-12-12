@@ -183,7 +183,6 @@ async function main() {
     },
     batch: loadConfig().batch,
     probe: db.getProbeBaseline(ctx4.h, loadConfig().model)?.registered_at ? 'baseline registered' : 'none',
-    model_version: db.listDocuments(ctx4.h).length ? null : null,
     review_queue: review.length,
     dropped_sections: docs.map((d) => JSON.parse(readFileSync(join(ctx.dataDir, 'base', d.doc_id, `v${d.doc_version}.report.json`), 'utf8')).droppedSections?.length ?? 0),
   };

@@ -158,6 +158,20 @@ test('6.6 / 6.7 差量：未变块 chunk_id 不变，未变节重算计数为 0'
     assert.equal(c.span.end - c.span.start, old.span.end - old.span.start, '未改动的块长度变了');
     assert.ok(c.span.start > old.span.start, '前面改了 2 个字，后面的块区间应当整体后移');
   }
+
+  // 上面只证明「复用的那些确实对」。这里反过来钉住另一头：
+  // 内容没变的节，它下面的**每一块**都必须被复用——少一块就是差量漏做了。
+  const oldSections = db.listSections(ctx.h, v1.doc_id, 1);
+  const newHashByPath = new Map(
+    db.listSections(ctx.h, v1.doc_id, 2).map((s) => [s.title_path.join('\u0001'), s.text_hash])
+  );
+  const unchanged = oldSections.filter((s) => newHashByPath.get(s.title_path.join('\u0001')) === s.text_hash);
+  const unchangedSectionIds = new Set(unchanged.map((s) => s.section_id));
+  const shouldReuse = oldChunks.filter((c) => unchangedSectionIds.has(c.section_id));
+  assert.ok(shouldReuse.length > 0, '这一版至少该留下几个未变节，否则这条断言是空的');
+  const newIds = new Set(newChunks.map((c) => c.chunk_id));
+  const missed = shouldReuse.filter((c) => !newIds.has(c.chunk_id));
+  assert.equal(missed.length, 0, `${missed.length} 个未变节的块没被复用，差量漏做了`);
   // 旧版的行没被删，只是状态变了
   assert.equal(db.listChunks(ctx.h, v1.doc_id, 1).length, oldChunks.length);
   assert.ok(db.listChunks(ctx.h, v1.doc_id, 1).every((c) => c.status === 'superseded'));
@@ -237,6 +251,22 @@ test('8.3 缺一块向量 → 门槛拒绝，整篇不进 v_searchable', () => {
   assert.ok(g.reasons.some((r) => r.startsWith('vectors_1_of_2')));
   assert.equal(db.getDocument(h, 'gatedoc', 1).status, 'indexed');
   assert.equal(query.countBlocks(h), 0, '未发布的块不能被检索到');
+});
+
+test('8.15a 交付契约齐备：每个可检索块的字段一个不缺', async () => {
+  const ctx = makeCtx();
+  await ingestFixture(ctx, 'guide.html');
+  const blocks = query.listBlocks(ctx.h, { dataDir: ctx.dataDir });
+  assert.ok(blocks.length > 0);
+  for (const b of blocks) {
+    for (const f of query.DELIVERY_FIELDS) {
+      assert.ok(f in b, `块 ${b.chunk_id} 缺交付字段 ${f}`);
+    }
+    // 交付字段不许是 undefined：null 表示「确实没有」，undefined 表示「忘了填」
+    for (const f of query.DELIVERY_FIELDS) {
+      assert.notEqual(b[f], undefined, `块 ${b.chunk_id} 的 ${f} 是 undefined`);
+    }
+  }
 });
 
 test('8.15 病种跟着材料走：改标签后块返回新值，块行不用重写', async () => {
@@ -369,6 +399,44 @@ test('8.3 向量段失败后可续跑，且不重新归一', async () => {
   assert.ok(report.chunk.chunks > 0);
 });
 
+test('8.4b 人工 publish 必须接管旧版：两版不能同时在可检索集合里', async () => {
+  const ctx = makeCtx();
+  const v1 = await ingestFixture(ctx, 'notes.md');
+  assert.equal(db.getDocument(ctx.h, v1.doc_id, 1).status, 'published');
+
+  // 造一个 v2（同 doc_id、新版本，内容要改一处否则撞原件哈希）
+  const text = readFileSync(join(FIXTURES, 'notes.md'), 'utf8').replace(
+    '第四个分歧是随访间隔。',
+    '第四个分歧是随访间隔与记录格式。'
+  );
+  const r = await startIngest(ctx, baseBody(putText(ctx, 'notes-v2.md', text), { as_new_version_of: v1.doc_id }));
+  await r.job;
+  const v2 = { doc_id: r.doc_id, doc_version: r.doc_version };
+  assert.ok(v2.doc_version > 1, '应当是第二个版本');
+
+  // 流水线已自动接管；这里直接改库把它回退成"没接管"的状态，
+  // 好验证人工 publish 路径自己也会接管（此时不走 state 的日志，是刻意的）
+  db.setDocumentStatus(ctx.h, { doc_id: v2.doc_id, doc_version: v2.doc_version, status: 'indexed' });
+  db.setChunkStatus(ctx.h, { doc_id: v2.doc_id, doc_version: v2.doc_version, status: 'active' });
+  db.setDocumentStatus(ctx.h, { doc_id: v1.doc_id, doc_version: 1, status: 'published' });
+  db.setChunkStatus(ctx.h, { doc_id: v1.doc_id, doc_version: 1, status: 'active' });
+
+  const res = state.applyManualAction(ctx.h, {
+    doc_id: v2.doc_id,
+    doc_version: v2.doc_version,
+    action: 'publish',
+    reason: '人工复核后上线',
+  });
+  assert.equal(res.superseded, 1, '人工 publish 应当把 v1 接管掉');
+  assert.equal(db.getDocument(ctx.h, v1.doc_id, 1).status, 'superseded');
+  assert.equal(db.getDocument(ctx.h, v2.doc_id, v2.doc_version).status, 'published');
+
+  // 视图里同一份材料只剩一个版本
+  const rows = db.listSearchable(ctx.h);
+  const versions = new Set(rows.filter((r) => r.doc_id === v2.doc_id).map((r) => r.doc_version));
+  assert.deepEqual([...versions], [v2.doc_version], '可检索集合里出现了两个版本');
+});
+
 test('9.3 状态泄漏：视图计数与全表对得上，泄漏 0', async () => {
   const ctx = makeCtx();
   await ingestFixture(ctx, 'notes.md');
@@ -441,4 +509,30 @@ test('9.2 两份材料 × 3 个改动版本，差量与全量逐项一致', asyn
       );
     }
   }
+});
+
+test('4.7b 基底被替换后，检索出口把块的引用判成不可用（不是「大概还能用」）', async () => {
+  const ctx = makeCtx();
+  const v = await ingestFixture(ctx, 'notes.md');
+  const block = query.listBlocks(ctx.h, { dataDir: ctx.dataDir, limit: 1 })[0];
+  assert.ok(block, '应当有可检索块');
+  assert.equal(block.usable, true, '基底正常时块应当可用');
+
+  // 模拟换版后旧基底被替换：把基底文件改掉一个字
+  const p = join(ctx.dataDir, 'base', v.doc_id, 'v1.md');
+  writeFileSync(p, readFileSync(p, 'utf8') + '\n多出来的一行\n', 'utf8');
+
+  const after = query.getBlock(ctx.h, block.chunk_id, { dataDir: ctx.dataDir });
+  assert.equal(after.usable, false, '基底变了还判可用');
+  assert.equal(after.basis_reason, 'basis_changed');
+  assert.equal(
+    query.getBlock(ctx.h, block.chunk_id, { dataDir: ctx.dataDir, requireUsable: true }),
+    null,
+    'requireUsable 时不该返回这块'
+  );
+
+  // 没给 dataDir 时不能假装校验过
+  const unchecked = query.getBlock(ctx.h, block.chunk_id);
+  assert.equal(unchecked.usable, false);
+  assert.equal(unchecked.basis_reason, 'basis_not_checked');
 });

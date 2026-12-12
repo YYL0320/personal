@@ -146,6 +146,9 @@ test('2.5 v_searchable 只放 published + active', () => {
   });
   assert.equal(db.countSearchable(h), 0, 'retired 材料的块不该出现');
 
+  // 这里故意绕过 state.mjs 直写库层：本条验的是「视图定义本身对不对」，
+  // 走 state 会把迁移规则也算进来，验不出视图条件是否写对。
+  // 生产路径没有这种用法（8.1 与 grep 都守着）。
   db.setDocumentStatus(h, { doc_id: 'd1', doc_version: 1, status: 'published' });
   assert.equal(db.countSearchable(h), 1);
 
@@ -175,6 +178,31 @@ test('8.1 状态变更只有一个写入口，且每次都留痕', () => {
   const log = db.listStatusLog(h, 'd1', 1);
   assert.equal(log.length, 2);
   assert.deepEqual(log.map((l) => `${l.from_status}→${l.to_status}`), ['received→normalized', 'normalized→chunked']);
+
+  // 块级变更压在一条日志里，但必须说清动了几块（`affected`），
+  // 否则「哪几块被下线了」在排查时查不出来
+  db.insertSection(h, {
+    section_id: 's1', doc_id: 'd1', doc_version: 1, title_path: ['测试'],
+    declared_level: 1, effective_level: 1, span: { start: 0, end: 200 }, body_start: 5,
+    text_hash: h16('sec1'), seq: 0,
+  });
+  db.insertChunk(h, {
+    chunk_id: 'c1', doc_id: 'd1', doc_version: 1, section_id: 's1', seq: 0,
+    span: { start: 0, end: 100 }, overlap_prefix_len: 0, text: 'x'.repeat(100),
+    text_hash: h16('t1'), adjacent_prev: null, adjacent_next: null, dup_of: null,
+    section_first_sentence: '', status: 'active',
+  });
+  db.insertChunk(h, {
+    chunk_id: 'c2', doc_id: 'd1', doc_version: 1, section_id: 's1', seq: 1,
+    span: { start: 100, end: 200 }, overlap_prefix_len: 0, text: 'y'.repeat(100),
+    text_hash: h16('t2'), adjacent_prev: 'c1', adjacent_next: null, dup_of: null,
+    section_first_sentence: '', status: 'active',
+  });
+  state.transitionChunks(h, { doc_id: 'd1', doc_version: 1, to: 'superseded', reason: '换版' });
+  const chunkLog = db.listStatusLog(h, 'd1', 1).filter((l) => l.to_status === 'superseded');
+  assert.equal(chunkLog.length, 1, '一次批量下线应当只留一条');
+  assert.equal(chunkLog[0].affected, 2, 'affected 应当说明这次动了两块');
+  assert.equal(chunkLog[0].chunk_id, null, '批量变更没有单一 chunk_id');
 
   // 跳步被拒：normalized 不能直接 published
   seedDoc(h, { doc_id: 'd2', sha256_original: h16('o2'), content_hash: h16('c2') });

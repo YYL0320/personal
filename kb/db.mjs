@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS status_log (
   chunk_id    TEXT,
   from_status TEXT    NOT NULL,
   to_status   TEXT    NOT NULL,
+  affected    INTEGER NOT NULL DEFAULT 1,
   reason      TEXT,
   actor       TEXT    NOT NULL,
   at          INTEGER NOT NULL
@@ -442,10 +443,6 @@ export function getLatestVector(h, chunk_id) {
   return r ? { model: r.model, model_version: r.model_version, dim: r.dim, vec: bufToF32(r.vec) } : null;
 }
 
-export function hasVector(h, chunk_id, model_version) {
-  return !!one(h, `SELECT 1 AS x FROM vectors WHERE chunk_id = ? AND model_version = ?`, chunk_id, model_version);
-}
-
 /** 已落库的向量数（只统计该版本自己的块）。 */
 export function countVectorsForVersion(h, doc_id, doc_version, model_version) {
   const r = one(
@@ -504,16 +501,17 @@ export function deleteProbeBaseline(h, model) {
 
 // ---------------------------------------------------------------- status log
 
-export function insertStatusLog(h, { doc_id, doc_version, chunk_id, from_status, to_status, reason, actor, at }) {
+export function insertStatusLog(h, { doc_id, doc_version, chunk_id, from_status, to_status, affected = 1, reason, actor, at }) {
   return run(
     h,
-    `INSERT INTO status_log (doc_id, doc_version, chunk_id, from_status, to_status, reason, actor, at)
-     VALUES (?,?,?,?,?,?,?,?)`,
+    `INSERT INTO status_log (doc_id, doc_version, chunk_id, from_status, to_status, affected, reason, actor, at)
+     VALUES (?,?,?,?,?,?,?,?,?)`,
     doc_id,
     doc_version,
     chunk_id ?? null,
     from_status,
     to_status,
+    affected,
     reason ?? null,
     actor,
     at
@@ -527,11 +525,6 @@ export function listStatusLog(h, doc_id, doc_version) {
     doc_id,
     doc_version
   );
-}
-
-export function countStatusLog(h, doc_id, doc_version) {
-  const r = one(h, `SELECT COUNT(*) AS n FROM status_log WHERE doc_id = ? AND doc_version = ?`, doc_id, doc_version);
-  return r.n;
 }
 
 // ---------------------------------------------------------------- searchable view

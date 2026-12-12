@@ -82,6 +82,9 @@ export function modelVersionOf(h, model) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** 同一次摄入内部复用探针结果的时间窗。跨请求（比如几小时后续跑）必须重跑。 */
+const PROBE_REUSE_MS = 60_000;
+
 /** 可重试失败指数退避，上限 3 次（M002 §13.1）。不可重试的一律立即抛。 */
 export async function withRetry(fn, { attempts = 3, baseMs = 200, isRetryable = (e) => e?.retryable === true } = {}) {
   let lastErr;
@@ -183,7 +186,7 @@ export async function startIngest(ctx, body) {
       detail: { drift: probe.drift, detail: probe.detail },
     });
   }
-  ctx.probeResult = probe;
+  ctx.probeResult = { ...probe, at: Date.now() };
 
   const { doc_id, doc_version } = planInfo;
   // 标题是「文档」的属性，不是「文件」的属性：新版本换了文件名（notes-v2.md）
@@ -379,7 +382,7 @@ export async function continueIngest(ctx, { doc_id, doc_version }) {
           });
         }
       }
-      freshSections = d.changed;
+      freshSections = d.added;
     }
 
     const fresh = chunk(base, freshSections, { exclude: report.droppedRanges ?? [] });
@@ -392,15 +395,23 @@ export async function continueIngest(ctx, { doc_id, doc_version }) {
       ordered.push(...part);
     }
 
-    assignIds(ordered, doc_id);
-    linkAdjacency(ordered);
-    for (const c of ordered) {
+    const ided = assignIds(ordered, doc_id);
+    const ordered2 = ided.chunks;
+    linkAdjacency(ordered2);
+    for (const c of ordered2) {
       c.dup_of = dedupe.markDuplicate(h, { text_hash: c.text_hash, doc_id });
       c.section_first_sentence = c.section_first_sentence || '';
     }
+    // 同一标题路径下完全相同的文本会被 assignIds 丢掉后一份（块标识不含序号）
+    const idDropped = ided.dropped.map((d) => ({
+      reason: d.reason,
+      title_path: d.title_path,
+      span: d.span,
+      detail: '同一标题路径下有一段完全相同的文本，已丢弃后面的那份',
+    }));
 
     db.tx(h, () => {
-      for (const c of ordered) {
+      for (const c of ordered2) {
         db.insertChunk(h, {
           chunk_id: c.chunk_id,
           doc_version,
@@ -421,12 +432,12 @@ export async function continueIngest(ctx, { doc_id, doc_version }) {
     });
 
     report.chunk = {
-      chunks: ordered.length,
+      chunks: ordered2.length,
       reused: reusedChunks.length,
       fresh: fresh.chunks.length,
       diff,
       stats: fresh.stats,
-      warnings: fresh.warnings,
+      warnings: [...fresh.warnings, ...idDropped],
       orphans: fresh.orphans,
     };
     basis.writeReport(ctx.dataDir, doc_id, doc_version, report);
@@ -444,6 +455,15 @@ export async function continueIngest(ctx, { doc_id, doc_version }) {
   }
 
   // ---- ⑥ 向量
+  // resume 也是写入型摄入：一批向量要写给 provider，进来时没跑过探针（或跑过但已经
+  // 过了一分钟）就补跑一次。spec 要求「每次写入型摄入开始前 MUST 重嵌探针」，
+  // 同一任务内复用同一次结果不算违反——那不是「上一次摄入」。
+  if (!ctx.probeResult?.ok || Date.now() - (ctx.probeResult.at ?? 0) > PROBE_REUSE_MS) {
+    const p = await ctx.probeGate.check(ctx.h);
+    if (!p.ok) return fail('probe', p.reason || 'substrate_changed', false);
+    ctx.probeResult = { ...p, at: Date.now() };
+  }
+
   const modelVersion = ctx.probeResult?.fingerprint ?? modelVersionOf(h, ctx.config.model);
   if (!modelVersion) return fail('probe', 'probe_baseline_missing', false);
 

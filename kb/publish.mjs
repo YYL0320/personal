@@ -50,25 +50,13 @@ export function gate(h, { doc_id, doc_version, model_version }) {
  */
 export function publish(h, { doc_id, doc_version, actor = 'pipeline', reason = 'gate_passed' }) {
   return db.tx(h, () => {
-    const prev = db.getPublishedVersion(h, doc_id);
-    let superseded = null;
-    if (prev && prev.doc_version !== doc_version) {
-      state.transition(h, {
-        doc_id,
-        doc_version: prev.doc_version,
-        to: 'superseded',
-        actor,
-        reason: `被 v${doc_version} 接管`,
-      });
-      state.transitionChunks(h, {
-        doc_id,
-        doc_version: prev.doc_version,
-        to: 'superseded',
-        actor,
-        reason: `被 v${doc_version} 接管`,
-      });
-      superseded = prev.doc_version;
-    }
+    // 接管逻辑在 state 里，因为人工 publish 走同一条路径（否则两版会同时可检索）
+    const superseded = state.supersedeOlderVersions(h, {
+      doc_id,
+      keep_version: doc_version,
+      actor,
+      reason: `被 v${doc_version} 接管`,
+    });
     state.transition(h, { doc_id, doc_version, to: 'published', actor, reason });
     return { doc_id, doc_version, superseded };
   });

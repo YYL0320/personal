@@ -122,7 +122,6 @@ export function htmlToMarkdown(input) {
   let skip = 0;
   const lists = [];
   const anchors = [];
-  let heading = null;
   let table = null;
   let cell = null;
 
@@ -179,7 +178,6 @@ export function htmlToMarkdown(input) {
         const level = Number(name[1]);
         const text = buf.replace(/[ \t\n\r]+/g, ' ').trim();
         buf = '';
-        heading = null;
         if (text) out.push(`${'#'.repeat(level)} ${text}`);
         continue;
       }
@@ -257,7 +255,6 @@ export function htmlToMarkdown(input) {
 
       if (HEADING.has(name)) {
         flush();
-        heading = { level: Number(name[1]) };
         continue;
       }
       if (name === 'br') {

@@ -127,10 +127,34 @@ test('5.6 chunk_id 的分隔符防撞：["ab","c"] ≠ ["a","bc"]', () => {
       text_hash: 'h',
     },
   ];
-  const a = assignIds(mk(['ab', 'c']), 'doc1');
-  const b = assignIds(mk(['a', 'bc']), 'doc1');
+  const a = assignIds(mk(['ab', 'c']), 'doc1').chunks;
+  const b = assignIds(mk(['a', 'bc']), 'doc1').chunks;
   assert.notEqual(a[0].chunk_id, b[0].chunk_id);
   assert.equal(a[0].chunk_id.length, 16);
+});
+
+test('5.6 块标识不含序号：同路径同文本只留一块并告警，前面多一段不影响后面的 id', () => {
+  const mk = (path, text) => ({
+    title_path: path,
+    text,
+    span: { start: 0, end: text.length },
+    section_id: 's1',
+    overlap_prefix_len: 0,
+    text_hash: `h-${text.length}`,
+  });
+
+  // 同路径下两段完全相同的文本：第二块被丢弃（不是靠序号区分）
+  const twice = assignIds([mk(['A'], '同样的正文'), mk(['A'], '同样的正文')], 'doc1');
+  assert.equal(twice.chunks.length, 1, '重复文本应当只保留一块');
+  assert.equal(twice.dropped.length, 1, '丢弃必须留告警');
+  assert.equal(twice.dropped[0].reason, 'duplicate_chunk_text');
+
+  // 前面插入另一段后，原来那块 id 不变（序号会毁掉这件事）
+  const before = assignIds([mk(['A'], '第一段'), mk(['A'], '第二段')], 'doc1').chunks;
+  const after = assignIds([mk(['A'], '新插的一段'), mk(['A'], '第一段'), mk(['A'], '第二段')], 'doc1').chunks;
+  const bySuffix = (cs, s) => cs.find((c) => c.text === s).chunk_id;
+  assert.equal(bySuffix(before, '第二段'), bySuffix(after, '第二段'), '插入前文后原块的 id 不该变');
+  assert.equal(bySuffix(before, '第一段'), bySuffix(after, '第一段'));
 });
 
 test('5.7 邻接链：首块无 prev、末块无 next', () => {

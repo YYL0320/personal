@@ -7,6 +7,7 @@
 // 「关掉过滤」的参数：一旦能关，fail-closed 就只剩口号。
 
 import * as db from './db.mjs';
+import { verifyBasis } from './basis.mjs';
 
 /** 11 项交付契约（M002 §14.1）。缺一项就是 bug，不是「调用方自己补」。 */
 export const DELIVERY_FIELDS = Object.freeze([
@@ -29,8 +30,14 @@ export const DELIVERY_FIELDS = Object.freeze([
   'dup_of',
 ]);
 
-function toBlock(h, row, model_version) {
+/**
+ * 每一行都过一遍基底校验：`span` 是相对基底的偏移，基底一换，偏移就指向别处。
+ * 校验不过的块**照样返回**（好让调用方看见它为什么不可用），但 `usable` 是 false，
+ * 引用一律不许拿 `usable:false` 的块去回溯原文——那不是「大概还能用」，是不能用。
+ */
+function toBlock(h, row, { model_version = null, dataDir = null } = {}) {
   const v = model_version ? db.getVector(h, row.chunk_id, model_version) : db.getLatestVector(h, row.chunk_id);
+  const basis = dataDir ? verifyBasis(dataDir, row) : { ok: false, reason: 'basis_not_checked' };
   return {
     chunk_id: row.chunk_id,
     section_id: row.section_id,
@@ -39,6 +46,9 @@ function toBlock(h, row, model_version) {
     title_path: row.title_path,
     span: row.span,
     basis_hash: row.basis_hash,
+    basis_ok: basis.ok,
+    basis_reason: basis.ok ? null : basis.reason,
+    usable: basis.ok,
     text: row.text,
     vector: v ? { model: v.model, model_version: v.model_version, dim: v.dim } : null,
     vec: v ? v.vec : null,
@@ -53,14 +63,16 @@ function toBlock(h, row, model_version) {
   };
 }
 
-/** 可检索块清单。 */
-export function listBlocks(h, { model_version = null, limit = 5000 } = {}) {
-  return db.listSearchable(h, limit).map((r) => toBlock(h, r, model_version));
+/** 可检索块清单。`dataDir` 缺省时不校验基底，块的 `usable` 为 false 并标明原因。 */
+export function listBlocks(h, { model_version = null, limit = 5000, dataDir = null } = {}) {
+  return db.listSearchable(h, limit).map((r) => toBlock(h, r, { model_version, dataDir }));
 }
 
-export function getBlock(h, chunk_id, { model_version = null } = {}) {
+export function getBlock(h, chunk_id, { model_version = null, dataDir = null, requireUsable = false } = {}) {
   const row = db.getSearchableChunk(h, chunk_id);
-  return row ? toBlock(h, row, model_version) : null;
+  if (!row) return null;
+  const b = toBlock(h, row, { model_version, dataDir });
+  return requireUsable && !b.usable ? null : b;
 }
 
 /** 可检索块数。这是「状态泄漏 0」的分母。 */

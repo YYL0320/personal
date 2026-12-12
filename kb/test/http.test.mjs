@@ -223,4 +223,16 @@ test('8.11 接口错误一律带 failed_stage / reason / retryable', async () =>
   const j2 = await r2.json();
   assert.equal(j2.failed_stage, 'validate');
   assert.equal(j2.retryable, false);
+
+  // 404 这类「不像失败」的出口也得齐三项，否则调用方要写两条解析分支
+  const r3 = await get('/api/kb/docs/does-not-exist');
+  assert.equal(r3.status, 404);
+  const j3 = await r3.json();
+  for (const k of ['failed_stage', 'reason', 'retryable']) assert.ok(k in j3, `404 缺 ${k}`);
+  assert.equal(j3.failed_stage, 'request');
+
+  const r4 = await get('/api/kb/nope');
+  assert.equal(r4.status, 404);
+  const j4 = await r4.json();
+  for (const k of ['failed_stage', 'reason', 'retryable']) assert.ok(k in j4, `未知路由缺 ${k}`);
 });

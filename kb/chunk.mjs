@@ -359,17 +359,33 @@ export function skeletonOf(text, titlePath) {
 /**
  * 拼 chunk_id。用 NUL / SOH 做分隔符：标题里本来就有顿号、冒号、`>`，
  * 用 `|` 或 `>` 会撞（["ab","c"] 与 ["a","bc"] 拼出来一样）。
+ *
+ * **不含序号**（spec「块标识 MUST NOT 含序号」）。同一标题路径下出现完全相同的文本时，
+ * 语义上就是同一块，后来的直接丢弃并告警——而不是把第几次出现塞进哈希：
+ * 那会让「前面多一段」导致后面所有块的标识全变，差量当场失效。
  */
 export function assignIds(chunks, doc_id) {
-  const seen = new Map();
+  const seen = new Set();
+  const kept = [];
+  const dropped = [];
   for (const c of chunks) {
-    const key = `${c.title_path.join('\u0001')}\u0000${c.text}`;
-    const occ = seen.get(key) ?? 0;
-    seen.set(key, occ + 1);
     const base = `${doc_id}\u0000${c.title_path.join('\u0001')}\u0000${c.text}`;
-    c.chunk_id = sha256(occ ? `${base}\u0000${occ}` : base).slice(0, 16);
+    const id = sha256(base).slice(0, 16);
+    if (seen.has(id)) {
+      dropped.push({
+        section_id: c.section_id,
+        title_path: c.title_path,
+        span: c.span,
+        text_hash: c.text_hash,
+        reason: 'duplicate_chunk_text',
+      });
+      continue;
+    }
+    seen.add(id);
+    c.chunk_id = id;
+    kept.push(c);
   }
-  return chunks;
+  return { chunks: kept, dropped };
 }
 
 /** 前后邻接：按文档内顺序串成一条链，首块无 prev、末块无 next。 */

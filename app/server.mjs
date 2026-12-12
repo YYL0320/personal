@@ -41,7 +41,7 @@ let kb = null;
 try {
   kb = createKb();
   const m = kb.check.marked?.length || 0;
-  console.log(`知识库就绪 → ${kb.db.file}${m ? `（启动检查标了 ${m} 篇不一致）` : ''}`);
+  console.log(`知识库就绪 → ${kb.info().file}${m ? `（启动检查标了 ${m} 篇不一致）` : ''}`);
 } catch (e) {
   console.error(`知识库未就绪：${e?.message || e}（/api/kb/* 会返回 503）`);
 }
@@ -174,7 +174,17 @@ const server = createServer(async (req, res) => {
     }
 
     if (p.startsWith('/api/kb')) {
-      if (!kb) return json(res, 503, { error: '知识库未就绪', code: 'kb_not_ready', retryable: false });
+      if (!kb) {
+        // 跟 kb/http.mjs 的 fail() 保持同一套诊断三项：调用方不该因为「服务还没起」
+        // 就得换一条解析分支
+        return json(res, 503, {
+          error: '知识库未就绪',
+          code: 'kb_not_ready',
+          failed_stage: 'startup',
+          reason: '知识库模块没能初始化，/api/kb/* 全部不可用',
+          retryable: true,
+        });
+      }
       const handled = await kb.handle(req, res, p);
       if (handled) return;
     }

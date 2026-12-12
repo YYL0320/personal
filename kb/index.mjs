@@ -39,6 +39,10 @@ export {
 /**
  * 起一个可用的 kb：开库、做启动一致性检查、给出 HTTP 处理器与查询模块。
  * 一致性检查失败不该拦住服务起来——它只是把可疑的行标成 failed。
+ *
+ * **不返回裸库句柄**（spec「MUST NOT 暴露绕过该视图的句柄」）。`query` 已经绑好
+ * `dataDir`，调它就自动带基底校验；想绕过 `v_searchable` 得自己去 `import ./db.mjs`，
+ * 那就不再是「消费检索」而是「改写库」了。
  */
 export function createKb(opts = {}) {
   const ctx = createContext(opts);
@@ -48,5 +52,19 @@ export function createKb(opts = {}) {
   } catch (e) {
     check = { checked: 0, marked: [], error: String(e?.message || e) };
   }
-  return { ctx, handle: createKbApi(ctx), query, check, db: ctx.h };
+
+  const boundQuery = {
+    listBlocks: (o = {}) => query.listBlocks(ctx.h, { ...o, dataDir: o.dataDir ?? ctx.dataDir }),
+    getBlock: (chunk_id, o = {}) => query.getBlock(ctx.h, chunk_id, { ...o, dataDir: o.dataDir ?? ctx.dataDir }),
+    countBlocks: () => query.countBlocks(ctx.h),
+    leakageReport: () => query.leakageReport(ctx.h),
+    DELIVERY_FIELDS: query.DELIVERY_FIELDS,
+  };
+
+  return {
+    handle: createKbApi(ctx),
+    query: boundQuery,
+    check,
+    info: () => ({ file: ctx.h.file, dataDir: ctx.dataDir, model: ctx.config.model, dim: ctx.config.dim }),
+  };
 }

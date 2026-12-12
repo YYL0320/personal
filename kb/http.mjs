@@ -1,6 +1,6 @@
 // 运维用的 HTTP 接口（design D3）。
 //
-// 只有五个：清单 / 详情 / 触发 / 续跑 / 改状态 / 预检。
+// 只有六个：清单 / 详情 / 触发 / 续跑 / 改状态 / 预检。
 // **检索侧不走这里**——M003 同进程 import kb/query.mjs（design D10）。
 //
 // 安全边界：唯一一个「让请求读本地文件」的入口是 /ingest 与 /dedupe-check 的
@@ -9,8 +9,6 @@
 import * as db from './db.mjs';
 import * as state from './state.mjs';
 import * as ingest from './ingest.mjs';
-import { RegistrationError } from './registration.mjs';
-import { NormalizeError } from './normalize.mjs';
 
 function json(res, code, obj) {
   const b = Buffer.from(JSON.stringify(obj));
@@ -30,6 +28,9 @@ async function readBody(req, limit = 1024 * 1024) {
 }
 
 const STAGE_OF = {
+  not_found: 'request',
+  bad_json: 'request',
+  not_resumable: 'request',
   bad_tier: 'validate',
   bad_origin: 'validate',
   bad_authority: 'validate',
@@ -68,6 +69,14 @@ function fail(res, e) {
   });
 }
 
+/**
+ * 404 也走同一套诊断三项。spec 要求「接口错误一律带 failed_stage / reason / retryable」，
+ * 404 是最常见的错误出口，不能因为它「不像失败」就少给字段——调用方要能统一处理。
+ */
+function notFound(res, what) {
+  return fail(res, new ingest.IngestError(`${what} 不存在`, { code: 'not_found', status: 404 }));
+}
+
 function parseJson(buf) {
   if (!buf.length) return {};
   try {
@@ -99,7 +108,7 @@ export function createKbApi(ctx) {
       const mDetail = /^\/api\/kb\/docs\/([^/]+)$/.exec(p);
       if (mDetail && req.method === 'GET') {
         const d = ingest.docDetail(ctx, decodeURIComponent(mDetail[1]));
-        if (!d) return json(res, 404, { error: 'not found', code: 'not_found' }), true;
+        if (!d) return notFound(res, '文档'), true;
         return json(res, 200, d), true;
       }
 
@@ -117,7 +126,7 @@ export function createKbApi(ctx) {
       if (mResume && req.method === 'POST') {
         const doc_id = decodeURIComponent(mResume[1]);
         const doc = latest(ctx.h, doc_id);
-        if (!doc) return json(res, 404, { error: 'not found', code: 'not_found' }), true;
+        if (!doc) return notFound(res, '文档'), true;
         if (!ingest.isResumable(ctx.h, ctx, doc)) {
           return json(res, 409, {
             error: `状态 ${doc.status} 不可续跑`,
@@ -137,7 +146,7 @@ export function createKbApi(ctx) {
         const doc_id = decodeURIComponent(mStatus[1]);
         const body = parseJson(await readBody(req));
         const doc = body.doc_version ? db.getDocument(ctx.h, doc_id, Number(body.doc_version)) : latest(ctx.h, doc_id);
-        if (!doc) return json(res, 404, { error: 'not found', code: 'not_found' }), true;
+        if (!doc) return notFound(res, '文档'), true;
         const r = state.applyManualAction(ctx.h, {
           doc_id,
           doc_version: doc.doc_version,
@@ -154,17 +163,12 @@ export function createKbApi(ctx) {
         return json(res, 200, ingest.dedupeCheck(ctx, body)), true;
       }
 
-      return json(res, 404, { error: 'unknown kb route', code: 'unknown_route' }), true;
+      return fail(res, new ingest.IngestError('未知的 kb 接口', { code: 'unknown_route', status: 404, failed_stage: 'request' })), true;
     } catch (e) {
-      if (
-        e instanceof ingest.IngestError ||
-        e instanceof RegistrationError ||
-        e instanceof NormalizeError ||
-        e instanceof state.StateError ||
-        e instanceof state.ManualActionError
-      ) {
-        return fail(res, e), true;
-      }
+      // 不按异常类型分派：fail() 自己读 e.status / e.code / e.retryable，
+      // 认得这三个字段的异常（IngestError / RegistrationError / NormalizeError /
+      // StateError / ManualActionError）自然拿到正确的状态码，其余落 500。
+      // 之前这里按 instanceof 列了一遍、两个分支体却完全一样，等于白判断。
       return fail(res, e), true;
     }
   };

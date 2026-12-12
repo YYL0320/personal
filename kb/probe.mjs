@@ -114,29 +114,34 @@ export async function runProbe(h, { client, model, dim, texts = PROBE_TEXTS, thr
 }
 
 /**
- * 进程内缓存（design D8）：同一进程生命周期里只跑一次探针。
- * 跨进程必须重跑——一个长期不重启的服务会带着过期判断干活。
+ * 探针闸门（spec「每次写入型摄入开始前 MUST 重嵌探针」）。
+ *
+ * 这里**不缓存跨请求的结果**：一个跑了一周的服务如果拿一周前的探针结论当准，
+ * 「同名模型昨天被静默换掉」这件事永远发现不了。15 条探针=一次调用≈100ms、
+ * 不到一分钱，省这一次调用换不来什么。
+ *
+ * 只保留「同一时刻并发提交共用一次」——那不是缓存过期问题，是别对着同一个
+ * provider 同时打两遍同样的探针。
  */
 export function createProbeGate(opts) {
-  let cached = null;
   let pending = null;
+  let last = null;
   return {
     async check(h) {
-      if (cached?.ok) return cached;
       if (pending) return pending;
       pending = runProbe(h, opts).then((r) => {
         pending = null;
-        if (r.ok) cached = r;
+        last = r;
         return r;
       });
       return pending;
     },
     reset() {
-      cached = null;
       pending = null;
+      last = null;
     },
-    get cachedResult() {
-      return cached;
+    get lastResult() {
+      return last;
     },
   };
 }

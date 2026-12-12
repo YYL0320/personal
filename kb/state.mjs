@@ -114,9 +114,12 @@ export function transitionChunks(h, { doc_id, doc_version, to, actor = 'pipeline
     db.insertStatusLog(h, {
       doc_id,
       doc_version,
+      // 单块时给出具体 id，批量时留 null；`affected` 说明这一批动了几块。
+      // 一次换版可能下线上千块，逐块写日志会把 status_log 撑爆而且没人这么查。
       chunk_id: before.length === 1 ? before[0].chunk_id : null,
-      from_status: before.map((c) => c.status).sort().join(','),
+      from_status: [...new Set(before.map((c) => c.status))].sort().join(','),
       to_status: to,
+      affected: before.length,
       reason,
       actor,
       at: Date.now(),
@@ -142,6 +145,22 @@ export class ManualActionError extends Error {
 }
 
 /**
+ * 把同一材料的其它已发布版本整树下线（接管）。调用方负责事务边界。
+ *
+ * 为什么放在这里而不是 `publish.mjs`：人工 `publish` 和流水线发布都要接管，
+ * 只让流水线接管的话，operator 对 v2 手发一次 publish，两版会同时 published、
+ * 同一段话在检索里命中两次、引用还指向两个版本。接管是状态机的性质，不是某条流水线的。
+ */
+export function supersedeOlderVersions(h, { doc_id, keep_version, actor, reason }) {
+  const prev = db.getPublishedVersion(h, doc_id);
+  if (!prev || prev.doc_version === keep_version) return null;
+  const why = reason || `被 v${keep_version} 接管`;
+  transition(h, { doc_id, doc_version: prev.doc_version, to: 'superseded', actor, reason: why });
+  transitionChunks(h, { doc_id, doc_version: prev.doc_version, to: 'superseded', actor, reason: why });
+  return prev.doc_version;
+}
+
+/**
  * 人工动作：要原因、要写日志、要原子。
  * quarantine 特殊：材料级走 retired（不可检索），块级另标 quarantined 留证据。
  */
@@ -154,12 +173,24 @@ export function applyManualAction(h, { doc_id, doc_version, action, reason, acto
   const cur = db.getDocument(h, doc_id, doc_version);
   if (!cur) throw new ManualActionError('文档不存在', 'not_found');
 
-  const r = transition(h, { doc_id, doc_version, to: spec.to, actor, reason });
-  if (spec.chunkStatus) {
-    transitionChunks(h, { doc_id, doc_version, to: spec.chunkStatus, actor, reason });
-  } else if (spec.to === 'retired') {
-    // 撤回：块跟着不可检索（视图已按材料状态过滤，这里只是让块级状态与材料一致）
-    transitionChunks(h, { doc_id, doc_version, to: 'retired', actor, reason });
-  }
-  return r;
+  return db.tx(h, () => {
+    let superseded = null;
+    if (action === 'publish') {
+      // 人工发布同样要接管旧版，理由见 supersedeOlderVersions
+      superseded = supersedeOlderVersions(h, {
+        doc_id,
+        keep_version: doc_version,
+        actor,
+        reason: `被 v${doc_version} 人工接管`,
+      });
+    }
+    const r = transition(h, { doc_id, doc_version, to: spec.to, actor, reason });
+    if (spec.chunkStatus) {
+      transitionChunks(h, { doc_id, doc_version, to: spec.chunkStatus, actor, reason });
+    } else if (spec.to === 'retired') {
+      // 撤回：块跟着不可检索（视图已按材料状态过滤，这里只是让块级状态与材料一致）
+      transitionChunks(h, { doc_id, doc_version, to: 'retired', actor, reason });
+    }
+    return { ...r, superseded };
+  });
 }
