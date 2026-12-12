@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>数字人医生 · 语音链路 POC</title>
+<link rel="icon" href="data:," />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.js"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg-0: #0e1413;
+    --bg-1: #16211f;
+    --ink: #eef4f2;
+    --ink-2: #9fb3ad;
+    --ink-3: #6b827c;
+    --accent: #4ecfa8;
+    --accent-dim: #2b6b58;
+    --line: rgba(255,255,255,.10);
+    --panel: rgba(18,28,26,.72);
+    --warn: #e0a054;
+    --bad: #e0715f;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    background:
+      radial-gradient(120% 90% at 50% 8%, #23332f 0%, #16211f 42%, #0e1413 78%);
+    color: var(--ink);
+    font-family: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+
+  /* 顶部信息 */
+  .topbar {
+    position: fixed; top: 0; left: 0; right: 0;
+    padding: 18px 22px; display: flex; align-items: flex-start;
+    justify-content: space-between; gap: 16px; pointer-events: none;
+  }
+  .brand { pointer-events: auto; }
+  .brand .kicker {
+    font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--accent); font-weight: 600;
+  }
+  .brand h1 { font-size: 15px; font-weight: 550; margin: 4px 0 0; letter-spacing: .01em; }
+  .brand p { margin: 3px 0 0; font-size: 11.5px; color: var(--ink-3); }
+
+  /* 延迟面板 */
+  .hud {
+    pointer-events: auto;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 11px 13px; min-width: 208px;
+    backdrop-filter: blur(14px);
+    font-variant-numeric: tabular-nums;
+  }
+  .hud .hd { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 8px; }
+  .hud .row { display: flex; justify-content: space-between; font-size: 12px; line-height: 1.85; color: var(--ink-2); }
+  .hud .row b { color: var(--ink); font-weight: 550; }
+  .hud .row b.warn { color: var(--warn); }
+  .hud .row b.bad { color: var(--bad); }
+  .hud .sep { height: 1px; background: var(--line); margin: 7px 0; }
+
+  /* 字幕 */
+  .subs {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 132px; width: min(720px, calc(100vw - 36px));
+    display: flex; flex-direction: column; gap: 8px; align-items: center;
+    pointer-events: none;
+  }
+  .bubble {
+    max-width: 100%; padding: 9px 15px; border-radius: 14px;
+    font-size: 14.5px; line-height: 1.6;
+    background: var(--panel); border: 1px solid var(--line);
+    backdrop-filter: blur(12px);
+    animation: rise .22s ease-out both;
+  }
+  .bubble.me { color: var(--ink-2); font-size: 13.5px; align-self: center; opacity: .92; }
+  .bubble.her { color: var(--ink); }
+  .bubble.err { color: var(--bad); font-size: 12.5px; }
+  .bubble:nth-last-child(n+3) { opacity: .5; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+
+  /* 底部控制条 */
+  .dock {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 22px; width: min(720px, calc(100vw - 32px));
+    display: flex; align-items: center; gap: 12px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 20px; padding: 10px 12px;
+    backdrop-filter: blur(18px);
+    box-shadow: 0 18px 50px rgba(0,0,0,.42);
+  }
+  .talk {
+    flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px;
+    height: 48px; border-radius: 14px; border: 1px solid transparent;
+    background: linear-gradient(180deg, #3fbf99, #2f9c7b);
+    color: #06231b; font-size: 14.5px; font-weight: 600; letter-spacing: .02em;
+    cursor: pointer; transition: transform .12s ease, filter .12s ease, background .2s;
+    touch-action: none;
+  }
+  .talk:hover { filter: brightness(1.06); }
+  .talk:active, .talk.on { transform: scale(.985); background: linear-gradient(180deg, #f0785f, #d8594a); color: #fff; }
+  .talk[disabled] { opacity: .4; cursor: not-allowed; }
+  .talk .mic { width: 15px; height: 15px; }
+
+  .iconbtn {
+    width: 44px; height: 44px; border-radius: 13px; flex: none;
+    border: 1px solid var(--line); background: rgba(255,255,255,.04);
+    color: var(--ink-2); cursor: pointer; display: grid; place-items: center;
+    transition: background .15s, color .15s;
+  }
+  .iconbtn:hover { background: rgba(255,255,255,.09); color: var(--ink); }
+  .iconbtn.on { color: var(--accent); border-color: var(--accent-dim); background: rgba(78,207,168,.10); }
+
+  .picker {
+    appearance: none; height: 44px; padding: 0 30px 0 12px; border-radius: 13px;
+    border: 1px solid var(--line); background: rgba(255,255,255,.04);
+    color: var(--ink-2); font-size: 12.5px; cursor: pointer; max-width: 168px;
+    background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%), linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+    background-position: calc(100% - 16px) 19px, calc(100% - 11px) 19px;
+    background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
+  }
+  .picker option { background: #16211f; color: var(--ink); }
+
+  /* 状态 */
+  .state {
+    position: fixed; top: 96px; left: 22px;
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11.5px; color: var(--ink-2); letter-spacing: .04em;
+    padding: 6px 12px; border-radius: 999px;
+    background: rgba(18,28,26,.6); border: 1px solid var(--line);
+    backdrop-filter: blur(12px);
+    transition: opacity .25s;
+  }
+  .state .led { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+  .state[data-s="listening"] .led { background: var(--warn); animation: pulse 1s infinite; }
+  .state[data-s="thinking"] .led { background: var(--accent); animation: pulse .8s infinite; }
+  .state[data-s="speaking"] .led { background: var(--accent); }
+  @keyframes pulse { 50% { opacity: .2; } }
+
+  /* 输入兜底 */
+  .typebar {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 100px; width: min(720px, calc(100vw - 32px));
+    display: none; gap: 8px;
+  }
+  .typebar.show { display: flex; }
+  body.typing .subs { bottom: 154px; }
+  .typebar input {
+    flex: 1; height: 42px; padding: 0 14px; border-radius: 12px;
+    border: 1px solid var(--line); background: rgba(10,18,16,.9);
+    color: var(--ink); font-size: 13.5px; outline: none;
+  }
+  .typebar input:focus { border-color: var(--accent-dim); }
+
+  #boot {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: #0e1413; color: var(--ink-2); font-size: 13px; z-index: 9;
+    transition: opacity .5s;
+  }
+  #boot .bar { width: 180px; height: 2px; background: rgba(255,255,255,.1); border-radius: 2px; overflow: hidden; margin-top: 14px; }
+  #boot .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+
+  @media (max-width: 720px) {
+    .hud { display: none; }
+    .brand p { display: none; }
+    .subs { bottom: 128px; }
+    .picker { max-width: 110px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="stage"></div>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="kicker">POC · L0-A</div>
+    <h1>数字人医生 · 语音闭环</h1>
+    <p>按住说话 → ASR → LLM → 流式 TTS → 音频驱动口型</p>
+  </div>
+  <div class="hud" id="hud">
+    <div class="hd">链路延迟</div>
+    <div class="row"><span>ASR 终稿</span><b data-k="asr">—</b></div>
+    <div class="row"><span>LLM 首 token</span><b data-k="ttft">—</b></div>
+    <div class="row"><span>首句完成</span><b data-k="sent">—</b></div>
+    <div class="row"><span>TTS 首包</span><b data-k="tts">—</b></div>
+    <div class="sep"></div>
+    <div class="row"><span>松手到开口</span><b data-k="silence">—</b></div>
+  </div>
+</div>
+
+<div class="state" data-s="idle" id="state"><span class="led"></span><span id="stateText">准备中</span></div>
+
+<div class="subs" id="subs"></div>
+
+<div class="typebar" id="typebar">
+  <input id="typeInput" placeholder="没有麦克风就直接打字，剩下的链路一样跑" />
+  <button class="iconbtn" id="typeSend" title="发送">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+  </button>
+</div>
+
+<div class="dock">
+  <select class="picker" id="avatarPicker" title="切换形象"></select>
+  <button class="talk" id="talk" disabled>
+    <svg class="mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+      <rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>
+    </svg>
+    <span id="talkLabel">按住说话</span>
+  </button>
+  <button class="iconbtn" id="typeToggle" title="打字输入">
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg>
+  </button>
+  <button class="iconbtn" id="stopBtn" title="打断她">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+  </button>
+</div>
+
+<div id="boot"><div style="text-align:center"><div id="bootText">正在加载形象…</div><div class="bar"><i id="bootBar"></i></div></div></div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

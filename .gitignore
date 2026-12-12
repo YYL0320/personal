@@ -26,3 +26,7 @@ venv/
 assets/media/
 *.wav
 *.mp3
+
+# 形象模型与探测产物（模型用 avatar/download-models.sh 重新拉）
+avatar/models/*.vrm
+tools/probe/results/
