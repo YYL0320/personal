@@ -6,6 +6,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, extname, dirname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createKb } from '../kb/index.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
@@ -34,6 +35,16 @@ const MODEL = {
   llm: process.env.MIMO_LLM || 'mimo-v2.6-pro-ultraspeed',
   tts: 'mimo-v2.5-tts',
 };
+
+// 知识库（摄入是离线批处理，跟对话链路互不依赖；起不来也不该拦服务）
+let kb = null;
+try {
+  kb = createKb();
+  const m = kb.check.marked?.length || 0;
+  console.log(`知识库就绪 → ${kb.db.file}${m ? `（启动检查标了 ${m} 篇不一致）` : ''}`);
+} catch (e) {
+  console.error(`知识库未就绪：${e?.message || e}（/api/kb/* 会返回 503）`);
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -160,6 +171,12 @@ const server = createServer(async (req, res) => {
 
     if (p === '/api/config') {
       return json(res, 200, { models: MODEL, tts: { sampleRate: 24000, channels: 1, bits: 16 } });
+    }
+
+    if (p.startsWith('/api/kb')) {
+      if (!kb) return json(res, 503, { error: '知识库未就绪', code: 'kb_not_ready', retryable: false });
+      const handled = await kb.handle(req, res, p);
+      if (handled) return;
     }
 
     // ---------- 静态 ----------

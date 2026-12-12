@@ -1,0 +1,11 @@
+{
+  "note": "原件清单。data/ 整体不进版本库，只有这个文件进——它证明「重新取回的是同一份」。加材料时补一条：文件名、sha256、来源地址、抓取日期、以及登记后的 doc_id。",
+  "schema": {
+    "file": "data/sources 下的文件名",
+    "sha256": "原件字节的 sha256",
+    "source": "来源 URL 或交接单编号",
+    "fetched_at": "YYYY-MM-DD",
+    "doc_id": "登记后由摄入分配的标识，登记前留空"
+  },
+  "originals": []
+}

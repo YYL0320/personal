@@ -1,0 +1,18 @@
+{
+  "provider": "zhipu",
+  "base_url": "https://open.bigmodel.cn/api/paas/v4",
+  "model": "embedding-3",
+  "dim": 1024,
+  "batch": 16,
+  "request_timeout_ms": 30000,
+  "job_timeout_ms": 600000,
+  "probe_threshold": 0.9999,
+  "measured": {
+    "status": "pending",
+    "note": "1.1-1.4 需真实 ZHIPU_API_KEY 才能填。字段含义：model 取响应里的 model 字段原值；batch 取 16/32/64 三档里最大稳定值；token 边界取 800 字与 2500 字两次实测。在填之前 batch=16 是 design D7 的保守默认值，不是实测值。",
+    "response_model": null,
+    "has_version_field": null,
+    "token_boundary": null,
+    "batch_measured": null
+  }
+}

@@ -1,0 +1,142 @@
+// 探针：对付「同名模型静默升级」。
+//
+// M002 §11.5 的结论是硬性的：云端 provider 的响应里没有版本串，所以
+// 「model_version」只能是我们自己登记出来的指纹。指纹不变不代表底层没换，
+// 所以每次写入型摄入之前重嵌一遍固定探针，跟基线比余弦；漂了就停。
+//
+// 纪律：漂移时**不动基线**。基线只许人删——自动覆盖会让下一次漂移无从判定。
+
+import { createHash } from 'node:crypto';
+import * as db from './db.mjs';
+import { cosine } from './embed/client.mjs';
+import { PROBE_TEXTS } from './embed/probes.mjs';
+
+const sha256 = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
+
+export function probeSetHash(texts = PROBE_TEXTS) {
+  return sha256([...texts].join('\u0000')).slice(0, 16);
+}
+
+/** model_version = 基线指纹（模型标识 + 登记日期 + 探针集哈希）。 */
+export function fingerprint({ model, registered_at, probe_set_hash }) {
+  return sha256(`${model}\u0000${registered_at}\u0000${probe_set_hash}`).slice(0, 16);
+}
+
+async function embedAll(client, texts, { model, dim, batch }) {
+  const out = [];
+  for (let i = 0; i < texts.length; i += batch) {
+    const slice = texts.slice(i, i + batch);
+    const r = await client.embed({ texts: slice, model, dim });
+    out.push(...r.vectors);
+  }
+  return out;
+}
+
+/**
+ * 跑一次探针检查。第一次调用登记基线，之后每次比对。
+ *
+ * @returns {{ok:boolean, reason?:string, fingerprint:string, registered:boolean, min:number, drift:Array}}
+ */
+export async function runProbe(h, { client, model, dim, texts = PROBE_TEXTS, threshold = 0.9999, batch = 16, now = Date.now(), register = true }) {
+  const setHash = probeSetHash(texts);
+  const existing = db.getProbeBaseline(h, model);
+
+  let vectors;
+  try {
+    vectors = await embedAll(client, texts, { model, dim, batch });
+  } catch (e) {
+    return { ok: false, reason: 'probe_failed', detail: e?.message, fingerprint: null, registered: false, min: 0, drift: [] };
+  }
+  for (const v of vectors) {
+    if (v.length !== dim) {
+      return {
+        ok: false,
+        reason: 'probe_dim_changed',
+        detail: `探针向量维度 ${v.length}，配置是 ${dim}`,
+        fingerprint: null,
+        registered: false,
+        min: 0,
+        drift: [],
+      };
+    }
+  }
+
+  if (!existing) {
+    if (!register) {
+      return { ok: false, reason: 'no_baseline', fingerprint: null, registered: false, min: 0, drift: [] };
+    }
+    db.putProbeBaseline(h, { model, dim, registered_at: now, probe_set_hash: setHash, vecs: vectors });
+    const fp = fingerprint({ model, registered_at: now, probe_set_hash: setHash });
+    return { ok: true, fingerprint: fp, registered: true, min: 1, drift: [] };
+  }
+
+  if (existing.dim !== dim) {
+    return {
+      ok: false,
+      reason: 'probe_dim_changed',
+      detail: `基线维度 ${existing.dim}，配置 ${dim}`,
+      fingerprint: fingerprint({ ...existing }),
+      registered: false,
+      min: 0,
+      drift: [],
+    };
+  }
+
+  // 探针集换了，基线就不能再代表当前模型——按漂移处理，但给出可辨识的原因
+  if (existing.probe_set_hash !== setHash) {
+    return {
+      ok: false,
+      reason: 'probe_set_changed',
+      detail: '探针集与基线不是同一套，基线需要人工重置',
+      fingerprint: fingerprint({ ...existing }),
+      registered: false,
+      min: 0,
+      drift: [],
+    };
+  }
+
+  const drift = [];
+  let min = 1;
+  for (let i = 0; i < vectors.length; i++) {
+    const c = cosine(vectors[i], existing.vecs[i]);
+    if (c < min) min = c;
+    if (c < threshold) drift.push({ index: i, text: texts[i], cosine: c });
+  }
+
+  return {
+    ok: drift.length === 0,
+    reason: drift.length ? 'substrate_changed' : undefined,
+    fingerprint: fingerprint({ ...existing }),
+    registered: false,
+    min,
+    drift,
+  };
+}
+
+/**
+ * 进程内缓存（design D8）：同一进程生命周期里只跑一次探针。
+ * 跨进程必须重跑——一个长期不重启的服务会带着过期判断干活。
+ */
+export function createProbeGate(opts) {
+  let cached = null;
+  let pending = null;
+  return {
+    async check(h) {
+      if (cached?.ok) return cached;
+      if (pending) return pending;
+      pending = runProbe(h, opts).then((r) => {
+        pending = null;
+        if (r.ok) cached = r;
+        return r;
+      });
+      return pending;
+    },
+    reset() {
+      cached = null;
+      pending = null;
+    },
+    get cachedResult() {
+      return cached;
+    },
+  };
+}

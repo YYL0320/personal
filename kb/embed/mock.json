@@ -1,0 +1,9 @@
+{
+  "note": "mock 响应模板。形状照抄智谱 /v1/embeddings 的真实返回（model + data[].embedding + usage），向量本身由 sha256(model + salt + text) 派生，确定但不随机。salt 改动等于换了一个「模型」。",
+  "salt": "kb-mock-v1",
+  "response_shape": {
+    "object": "list",
+    "data": [{ "object": "embedding", "index": 0, "embedding": "<dim 个浮点数>" }],
+    "usage": { "prompt_tokens": 0, "total_tokens": 0 }
+  }
+}
