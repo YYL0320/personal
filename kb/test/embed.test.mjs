@@ -109,7 +109,7 @@ test('7.6 真 client：响应不归一也无关，向量原样返回（归一由
   assert.equal(r.model_version, undefined);
 });
 
-test('探针集：三种形态各 ≥3 条，且指纹随探针文本变化', () => {
+test('探针集：三种形态各 ≥3 条；指纹随探针变、不随登记时刻变', () => {
   assert.ok(PROBE_TEXTS.length >= 10 && PROBE_TEXTS.length <= 20, `探针 ${PROBE_TEXTS.length} 条`);
   assert.equal(new Set(PROBE_TEXTS).size, PROBE_TEXTS.length, '探针有重复');
 
@@ -117,12 +117,18 @@ test('探针集：三种形态各 ≥3 条，且指纹随探针文本变化', ()
   const h2 = probeSetHash([...PROBE_TEXTS.slice(0, -1), '换掉的一条']);
   assert.notEqual(h1, h2);
 
-  const fp1 = fingerprint({ model: 'embedding-3', registered_at: 1, probe_set_hash: h1 });
-  const fp2 = fingerprint({ model: 'embedding-3', registered_at: 1, probe_set_hash: h1 });
-  const fp3 = fingerprint({ model: 'embedding-3', registered_at: 1, probe_set_hash: h2 });
+  const fp1 = fingerprint({ model: 'embedding-3', probe_set_hash: h1 });
+  const fp2 = fingerprint({ model: 'embedding-3', probe_set_hash: h1 });
+  const fp3 = fingerprint({ model: 'embedding-3', probe_set_hash: h2 });
   assert.equal(fp1, fp2, '同条件指纹必须不变');
   assert.notEqual(fp1, fp3, '探针变了指纹要变');
   assert.equal(fp1.length, 16);
+
+  // 登记时刻不进指纹：同一模型换个库、或删库重建，指纹必须一样，
+  // 否则 vectors 主键 (chunk_id, model_version) 会把同一批向量分成两代。
+  const fpOther = fingerprint({ model: 'embedding-3', registered_at: 1797072806384, probe_set_hash: h1 });
+  assert.equal(fp1, fpOther, '换一次登记时刻不该换指纹');
+  assert.notEqual(fp1, fingerprint({ model: 'embedding-4', probe_set_hash: h1 }), '换模型要换指纹');
 });
 
 test('mock 向量是单位向量（余弦的分子分母不会互相抵消成噪声）', async () => {

@@ -427,6 +427,20 @@ export function insertVector(h, { chunk_id, model, model_version, dim, vec }) {
   );
 }
 
+/**
+ * 把某一代指纹下的向量整体改挂到新一代指纹。
+ *
+ * 只在一个前提下成立：**向量本身没变，变的只是指纹的算法**（例如指纹不再
+ * 含登记时刻）。模型真换了必须重嵌，用这个函数会把两代向量混成一代。
+ * 备份恢复/跨环境迁移时也用它——旧库的指纹若与当前算法算出来不同，
+ * 先改挂，再谈比对。
+ */
+export function renameModelVersion(h, from, to) {
+  if (!from || !to) throw new Error('renameModelVersion 需要 from 与 to');
+  if (from === to) return 0;
+  return run(h, `UPDATE vectors SET model_version = ? WHERE model_version = ?`, to, from).changes;
+}
+
 export function getVector(h, chunk_id, model_version) {
   const r = one(h, `SELECT model, model_version, dim, vec FROM vectors WHERE chunk_id = ? AND model_version = ?`,
     chunk_id, model_version);

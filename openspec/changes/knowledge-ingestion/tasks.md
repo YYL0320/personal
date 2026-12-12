@@ -24,7 +24,7 @@
 - [x] 2.5 建 `v_searchable` 视图（`documents.status='published' AND chunks.status='active'`）——验证：手工插入一条 `retired` 材料的块，查视图查不到；改成 `published` 后能查到
 - [x] 2.6 写 `kb/README.md`：怎么起库、怎么跑一篇、环境变量有哪些——验证：照文档从零跑一遍能成功，且文档里没有真实 key
 - [x] 2.7 `.gitignore` 加 `data/`，并写 `data/originals.lock.json`（文件名 + sha256 + 来源地址 + 抓取日期）——验证：`git status` 看不到 `data/` 下的库与原件；`lock.json` 能被 git 跟踪
-- [x] 2.8 把真材料放到白名单目录并登记原件哈希——验证：`data/sources/` 下文件存在、sha256 与 `data/originals.lock.json` 一致，`documents` 表有对应记录且已 `published`。**口径已定（2026-12-12）：只入 1 份真材料，不另存副本目录**——原件留在 `data/sources/`（`data/` 整体不进版本库），`lock.json` 记字节哈希与来源，用来证明「重新取回的是同一份」；原条目里的「两份」「`data/originals/` 下放副本」与实现（只记哈希、不存副本）不符，据此改。现状：《国家基层高血压防治管理指南2025年版》解读（PDF → md，`doc_id=0db0c08cbdcf8e36`，`tier=supplement`，`model_version=3bda66ef0f307ff4`），哈希一致、19 块 / 13 节、状态 `published`；第二份真材料不进本变更，由 `M004` §3.1 补登记
+- [x] 2.8 把真材料放到白名单目录并登记原件哈希——验证：`data/sources/` 下文件存在、sha256 与 `data/originals.lock.json` 一致，`documents` 表有对应记录且已 `published`。**口径已定（2026-12-12）：只入 1 份真材料，不另存副本目录**——原件留在 `data/sources/`（`data/` 整体不进版本库），`lock.json` 记字节哈希与来源，用来证明「重新取回的是同一份」；原条目里的「两份」「`data/originals/` 下放副本」与实现（只记哈希、不存副本）不符，据此改。现状：《国家基层高血压防治管理指南2025年版》解读（PDF → md，`doc_id=0db0c08cbdcf8e36`，`tier=supplement`，`model_version=f0b9285ef50f83b1`），哈希一致、19 块 / 13 节、状态 `published`；第二份真材料不进本变更，由 `M004` §3.1 补登记
 
 ## 3. 归一（②）
 

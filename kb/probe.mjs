@@ -17,9 +17,17 @@ export function probeSetHash(texts = PROBE_TEXTS) {
   return sha256([...texts].join('\u0000')).slice(0, 16);
 }
 
-/** model_version = 基线指纹（模型标识 + 登记日期 + 探针集哈希）。 */
-export function fingerprint({ model, registered_at, probe_set_hash }) {
-  return sha256(`${model}\u0000${registered_at}\u0000${probe_set_hash}`).slice(0, 16);
+/**
+ * model_version = 基线指纹（模型标识 + 探针集哈希）。
+ *
+ * 登记时刻**不进**指纹：它回答的是「哪一次登记」，不是「底层是不是同一套」。
+ * 算进去的代价是同一模型换个库、或删库重建就换一个 model_version，而
+ * `vectors` 的主键是 (chunk_id, model_version)——迁移时旧向量会挂在新指纹下，
+ * 被当成另一批，备份恢复与跨环境对账都对不齐。登记时刻留在 `probe_baseline`
+ * 表里，要查随时能查。
+ */
+export function fingerprint({ model, probe_set_hash }) {
+  return sha256(`${model}\u0000${probe_set_hash}`).slice(0, 16);
 }
 
 async function embedAll(client, texts, { model, dim, batch }) {
