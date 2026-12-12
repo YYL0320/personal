@@ -7,5 +7,14 @@
     "fetched_at": "YYYY-MM-DD",
     "doc_id": "登记后由摄入分配的标识，登记前留空"
   },
-  "originals": []
+  "originals": [
+    {
+      "file": "《国家基层高血压防治管理指南2025年版》解读_余振球.md",
+      "sha256": "0db0c08cbdcf8e363f8b7383dcf68f44168372b083b10b3b616c2fd1943ec3e3",
+      "source": "中国乡村医药 2025年12月第32卷第23期，DOI 10.19542/j.cnki.1006-5180.2511-901",
+      "fetched_at": "2026-12-12",
+      "doc_id": "0db0c08cbdcf8e36",
+      "note": "入库的是 PDF 转换件，非作者定稿。原件 《国家基层高血压防治管理指南2025年版》解读_余振球.pdf sha256=5017f4573f8a1534…，转换脚本 tools/pdf-flow-to-md.mjs，转换有损，引用数字须回原件核对"
+    }
+  ]
 }

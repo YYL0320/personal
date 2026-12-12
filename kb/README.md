@@ -109,8 +109,8 @@ node tools/kb-acceptance.mjs             # M002 §15 七条 + 从零重建，打
 
 | 项 | 原因 | 怎么补 |
 |---|---|---|
-| `1.1`–`1.4` 的 provider 实测数字 | 没有 `ZHIPU_API_KEY` | 拿到 key 后跑一次，把 `embed/config.json` 的 `measured` 与 `batch` 回填 |
-| 真材料验收（`2.8` / `9.x` 的实数） | 材料未提供 | 放进 `data/sources/` 后重跑 `tools/kb-acceptance.mjs` |
+| ~~`1.1`–`1.4` 的 provider 实测数字~~ | 已实测：单条 8000 字通过、batch 64 稳定、model 串无版本 | 复跑：`node tools/kb-provider-measure.mjs --write` |
+| 真材料验收（`2.8` / `9.x` 的实数） | 已入 1 份（PDF 转 md，19 块），缺第二份 | 再放一份进 `data/sources/`，`POST /api/kb/ingest` |
 | 物理清理与墓碑 | 设计明确不在本轮 | 等 M003 接上、会话日志开始引用块之后单开变更 |
 | FTS5 词面索引 | 中文分词在 FTS5 上不成立（见 `docs/adr/0001`） | 留给 M003 自建 bigram 倒排 |
 
