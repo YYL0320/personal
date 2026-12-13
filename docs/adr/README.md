@@ -6,20 +6,24 @@
 
 只收**已做、且不易逆转**的决策。判断标准：如果改回去要动到多个模块或重跑验证，才写。
 
-- 收：形象层与 harness 之间只走文本流、"病种即配置"、拒答不走模型
+- 收：`0001` 摄入不建全文索引、`0002` embedding 走云端、`0003` 检索入口分批返回——都是"改回去要动好几个模块或重跑验证"的那种
 - 不收：某个函数的签名、某个库的小版本、临时调试开关
 
 比 ADR 更上层的东西（形态选择、阶段划分、整体架构）在 `docs/main/` 的总体方案里，不重复写。
 
 ## 命名
 
-`NNNN-<kebab-slug>.md`，四位数字从 `0001` 起连续编号，不复用编号。
+`NNNN-<kebab-slug>.md`，四位数字从 `0001` 起连续编号，不复用编号。slug 写"决定了什么"，不写"讨论过什么"，例：`0003-batch-vs-single-retrieval-return.md`。
 
-```
-docs/adr/
-├── 0001-avatar-layer-text-only-interface.md
-└── 0002-refusal-is-code-not-prompt.md
-```
+实际文件以下方「清单」为准——**这里不再另举示例文件名**，避免示例与真实条目对不上。
+
+## 清单
+
+| 编号 | 决策 | 状态 | 日期 |
+|---|---|---|---|
+| [0001](0001-no-fts5-index-in-ingestion.md) | 知识摄入不建全文索引，词面检索整块留给 `M003` | accepted | 2026-12-12 |
+| [0002](0002-cloud-embedding-with-probe.md) | embedding 走云端，版本漂移用探针兜 | accepted | 2026-12-12 |
+| [0003](0003-batch-vs-single-retrieval-return.md) | 检索入口分两批返回，首屏不等语义路 | accepted | 2026-12-13 |
 
 ## 模板
 

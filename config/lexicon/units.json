@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "category": "units",
+    "description": "计量单位与写法归一。只由 normalizeDose() 使用（数字+单位 → 规范 term），不单独进倒排：'U'、'次'、'度' 这类单字/单字母进倒排会在英文串与普通量词里误匹配。"
+  },
+  "terms": [
+    { "canonical": "g", "dimension": "mass", "factor": 1, "aliases": ["克", "公克", "gram"] },
+    { "canonical": "mg", "dimension": "mass", "factor": 0.001, "aliases": ["毫克", "milligram"] },
+    { "canonical": "μg", "dimension": "mass", "factor": 0.000001, "aliases": ["微克", "ug", "mcg", "microgram"] },
+    { "canonical": "kg", "dimension": "mass", "factor": 1000, "aliases": ["公斤", "千克", "kilogram"] },
+    { "canonical": "斤", "dimension": "mass", "factor": 500, "aliases": ["市斤"] },
+    { "canonical": "两", "dimension": "mass", "factor": 50, "aliases": [] },
+
+    { "canonical": "L", "dimension": "volume", "factor": 1, "aliases": ["升", "公升", "liter", "litre"] },
+    { "canonical": "ml", "dimension": "volume", "factor": 0.001, "aliases": ["毫升", "cc", "西西", "mL"] },
+
+    { "canonical": "mmHg", "dimension": "pressure", "factor": null, "aliases": ["毫米汞柱", "毫米水银柱", "mmhg"] },
+    { "canonical": "kPa", "dimension": "pressure", "factor": null, "aliases": ["千帕"] },
+
+    { "canonical": "次/分", "dimension": "rate", "factor": null, "aliases": ["次每分钟", "次每分", "次/min", "bpm"] },
+    { "canonical": "次", "dimension": "count", "factor": null, "aliases": [] },
+    { "canonical": "片", "dimension": "count", "factor": null, "aliases": ["片剂", "tablet", "tab"] },
+    { "canonical": "粒", "dimension": "count", "factor": null, "aliases": ["胶囊", "capsule"] },
+    { "canonical": "袋", "dimension": "count", "factor": null, "aliases": ["包"] },
+    { "canonical": "支", "dimension": "count", "factor": null, "aliases": [] },
+    { "canonical": "丸", "dimension": "count", "factor": null, "aliases": [] },
+    { "canonical": "喷", "dimension": "count", "factor": null, "aliases": ["揿"] },
+
+    { "canonical": "U", "dimension": "activity", "factor": null, "aliases": ["单位", "IU", "国际单位", "iu"] },
+    { "canonical": "mmol/L", "dimension": "concentration", "factor": null, "aliases": ["毫摩尔每升", "毫摩尔/升"] },
+
+    { "canonical": "%", "dimension": "ratio", "factor": null, "aliases": ["百分之", "percent", "pct"] },
+    { "canonical": "℃", "dimension": "temperature", "factor": null, "aliases": ["摄氏度", "度", "°C"] },
+    { "canonical": "cm", "dimension": "length", "factor": null, "aliases": ["厘米"] },
+
+    { "canonical": "小时", "dimension": "time", "factor": null, "aliases": ["钟头", "h", "hr"] },
+    { "canonical": "分钟", "dimension": "time", "factor": null, "aliases": ["min"] },
+    { "canonical": "天", "dimension": "time", "factor": null, "aliases": ["日"] },
+    { "canonical": "周", "dimension": "time", "factor": null, "aliases": ["星期", "礼拜"] },
+    { "canonical": "个月", "dimension": "time", "factor": null, "aliases": [] }
+  ]
+}
