@@ -55,6 +55,12 @@
   }
   .brand h1 { font-size: 15px; font-weight: 550; margin: 4px 0 0; letter-spacing: .01em; }
   .brand p { margin: 3px 0 0; font-size: 11.5px; color: var(--ink-3); }
+  .brand .kblink {
+    display: inline-block; margin-top: 9px; padding-bottom: 1px;
+    font-size: 11.5px; color: var(--accent); text-decoration: none;
+    border-bottom: 1px solid var(--accent-dim);
+  }
+  .brand .kblink:hover { border-bottom-color: var(--accent); }
 
   /* 延迟面板 */
   .hud {
@@ -189,6 +195,7 @@
     <div class="kicker">POC · L0-A</div>
     <h1>数字人医生 · 语音闭环</h1>
     <p>按住说话 → ASR → LLM → 流式 TTS → 音频驱动口型</p>
+    <a class="kblink" href="/kb.html">知识库看板 →</a>
   </div>
   <div class="hud" id="hud">
     <div class="hd">链路延迟</div>

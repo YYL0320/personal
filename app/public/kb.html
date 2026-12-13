@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>知识库 · 摄入与检索状态</title>
+<link rel="icon" href="data:," />
+<style>
+  :root {
+    --bg-0: #0e1413;
+    --bg-1: #16211f;
+    --panel: rgba(18, 28, 26, .78);
+    --ink: #eef4f2;
+    --ink-2: #9fb3ad;
+    --ink-3: #6b827c;
+    --accent: #4ecfa8;
+    --accent-dim: #2b6b58;
+    --warn: #e0a054;
+    --bad: #e0715f;
+    --line: rgba(255, 255, 255, .10);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: radial-gradient(120% 80% at 50% -10%, #23332f 0%, #16211f 42%, #0e1413 80%);
+    color: var(--ink);
+    font-family: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 26px clamp(16px, 4vw, 44px) 60px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .kicker { font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+  h1 { font-size: 19px; font-weight: 600; margin: 6px 0 0; letter-spacing: .01em; }
+  .path { margin-top: 6px; font-size: 11.5px; color: var(--ink-3); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; word-break: break-all; }
+  .actions { display: flex; align-items: center; gap: 10px; }
+  .stamp { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  button {
+    font: inherit; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+    background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+    border-radius: 10px; padding: 7px 13px; transition: background .15s, color .15s, border-color .15s;
+  }
+  button:hover { background: rgba(255, 255, 255, .10); color: var(--ink); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { color: var(--accent); border-color: var(--accent-dim); background: rgba(78, 207, 168, .10); }
+
+  /* 概览四卡 */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(232px, 1fr)); gap: 12px; margin-top: 22px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px; backdrop-filter: blur(10px);
+  }
+  .card .hd { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); }
+  .card .v { font-size: 22px; font-weight: 550; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .card .v small { font-size: 12.5px; font-weight: 400; color: var(--ink-2); margin-left: 6px; }
+  .card .sub { margin-top: 7px; font-size: 11.5px; line-height: 1.7; color: var(--ink-3); }
+  .card .sub b { color: var(--ink-2); font-weight: 500; }
+  .card.warn { border-color: rgba(224, 160, 84, .35); }
+
+  /* 管道 */
+  section { margin-top: 28px; }
+  h2 { font-size: 13px; font-weight: 600; letter-spacing: .04em; margin: 0 0 12px; color: var(--ink); display: flex; align-items: center; gap: 10px; }
+  h2 .tip { font-size: 11.5px; font-weight: 400; color: var(--ink-3); letter-spacing: 0; }
+  .pipe { display: flex; gap: 8px; flex-wrap: wrap; }
+  .step {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 13px; border-radius: 11px; font-size: 12.5px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .step.empty { opacity: .38; }
+  .step .n { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
+  .step.empty .n { color: var(--ink-3); }
+  .step.failed { border-color: rgba(224, 113, 95, .4); }
+  .step.failed .n { color: var(--bad); }
+  .step.arrow { background: none; border: none; color: var(--ink-3); padding: 0 2px; }
+  .step.na { border-style: dashed; }
+
+  /* 表 */
+  .table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .table th {
+    text-align: left; font-weight: 500; font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--ink-3); padding: 0 12px 9px; white-space: nowrap;
+  }
+  .table td { padding: 10px 12px; border-top: 1px solid var(--line); color: var(--ink-2); vertical-align: middle; }
+  .table tbody tr { cursor: pointer; transition: background .12s; }
+  .table tbody tr:hover { background: rgba(255, 255, 255, .035); }
+  .table .title { color: var(--ink); font-size: 13px; }
+  .table .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .empty-row { padding: 22px 12px; color: var(--ink-3); font-size: 12.5px; }
+
+  .tag {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+    border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .tag.ok { color: var(--accent); border-color: var(--accent-dim); background: rgba(78, 207, 168, .10); }
+  .tag.warn { color: var(--warn); border-color: rgba(224, 160, 84, .4); background: rgba(224, 160, 84, .08); }
+  .tag.bad { color: var(--bad); border-color: rgba(224, 113, 95, .4); background: rgba(224, 113, 95, .08); }
+  .tag.dim { color: var(--ink-3); }
+
+  /* 抽屉 */
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(460px, 92vw);
+    background: #11201d; border-left: 1px solid var(--line);
+    padding: 22px 22px 40px; overflow-y: auto;
+    transform: translateX(102%); transition: transform .26s cubic-bezier(.2, .8, .2, 1);
+    box-shadow: -20px 0 60px rgba(0, 0, 0, .4); z-index: 5;
+  }
+  .drawer.show { transform: none; }
+  .drawer .close { position: absolute; top: 16px; right: 16px; }
+  .drawer h3 { font-size: 14.5px; font-weight: 600; margin: 0 44px 4px 0; line-height: 1.5; }
+  .drawer .meta { font-size: 11.5px; color: var(--ink-3); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+  .kv { display: grid; grid-template-columns: 76px 1fr; gap: 8px 12px; margin-top: 16px; font-size: 12.5px; }
+  .kv dt { color: var(--ink-3); }
+  .kv dd { margin: 0; color: var(--ink-2); word-break: break-word; }
+  .log { margin-top: 18px; }
+  .log .item { display: grid; grid-template-columns: 78px 1fr; gap: 10px; padding: 7px 0; border-top: 1px dashed rgba(255, 255, 255, .07); font-size: 12px; }
+  .log .item:first-child { border-top: none; }
+  .log .t { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .log .m { color: var(--ink-2); }
+  .log .m b { color: var(--ink); font-weight: 500; }
+  .log .m i { color: var(--ink-3); font-style: normal; }
+
+  /* 工具 */
+  .tool { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .tool input {
+    flex: 1; min-width: 260px; height: 36px; padding: 0 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(10, 18, 16, .8); color: var(--ink);
+    font-size: 12.5px; font-family: ui-monospace, Consolas, monospace; outline: none;
+  }
+  .tool input:focus { border-color: var(--accent-dim); }
+  .result { margin-top: 10px; font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+  .result code { font-family: ui-monospace, Consolas, monospace; color: var(--accent); }
+  .err { color: var(--bad); }
+
+  /* 上传 + 运行 */
+  .ingest { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 420px); gap: 12px; align-items: start; }
+  @media (max-width: 860px) { .ingest { grid-template-columns: minmax(0, 1fr); } }
+
+  .drop {
+    border: 1px dashed rgba(255, 255, 255, .18); border-radius: 14px;
+    background: rgba(18, 28, 26, .55); padding: 22px 18px; text-align: center;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .drop:hover, .drop.over { border-color: var(--accent-dim); background: rgba(78, 207, 168, .06); }
+  .drop .dz { font-size: 13px; color: var(--ink-2); }
+  .drop .dzn { margin-top: 7px; font-size: 11.5px; color: var(--ink-3); line-height: 1.7; }
+  .drop .picked { margin-top: 12px; font-size: 12.5px; color: var(--accent); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+  .drop .picked small { color: var(--ink-3); font-family: inherit; margin-left: 8px; }
+
+  .fields { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: flex-end; }
+  .fields label { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--ink-3); letter-spacing: .04em; }
+  .fields select, .fields input {
+    height: 34px; padding: 0 10px; border-radius: 9px; font-size: 12.5px;
+    border: 1px solid var(--line); background: rgba(10, 18, 16, .85); color: var(--ink);
+    outline: none; font-family: inherit; min-width: 96px;
+  }
+  .fields select:focus, .fields input:focus { border-color: var(--accent-dim); }
+  .fields .grow { flex: 1; min-width: 140px; }
+  .fields .grow input { width: 100%; }
+  .fields button { flex: none; white-space: nowrap; height: 34px; }
+
+  .run { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; min-height: 168px; }
+  .runHd { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); display: flex; justify-content: space-between; gap: 10px; }
+  .runHd .mono { text-transform: none; letter-spacing: 0; font-family: ui-monospace, Consolas, monospace; color: var(--ink-3); }
+  .stages { margin-top: 12px; }
+  .stage { display: grid; grid-template-columns: 16px 1fr auto; gap: 8px; align-items: center; padding: 6px 0; font-size: 12.5px; color: var(--ink-3); }
+  .stage + .stage { border-top: 1px dashed rgba(255, 255, 255, .06); }
+  .stage .dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(255, 255, 255, .16); justify-self: center; }
+  .stage.done { color: var(--ink-2); }
+  .stage.done .dot { background: var(--accent); }
+  .stage.live { color: var(--ink); }
+  .stage.live .dot { background: var(--warn); animation: blink 1s infinite; }
+  .stage.fail { color: var(--bad); }
+  .stage.fail .dot { background: var(--bad); }
+  .stage .meta { font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  @keyframes blink { 50% { opacity: .25; } }
+
+  .issues { margin-top: 12px; }
+  .issue { display: grid; grid-template-columns: 16px 1fr; gap: 8px; font-size: 12px; line-height: 1.65; padding: 4px 0; color: var(--ink-2); }
+  .issue .ic { text-align: center; font-size: 11px; }
+  .issue.ok .ic { color: var(--accent); }
+  .issue.warn .ic { color: var(--warn); }
+  .issue.bad .ic { color: var(--bad); }
+  .issue b { color: var(--ink); font-weight: 500; }
+
+  footer { margin-top: 34px; font-size: 11.5px; color: var(--ink-3); line-height: 1.9; }
+  footer code { font-family: ui-monospace, Consolas, monospace; color: var(--ink-2); }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <div class="kicker">KB · Ingestion &amp; Retrieval</div>
+    <h1>知识库 · 摄入与检索状态</h1>
+    <div class="path" id="path">读取中…</div>
+  </div>
+  <div class="actions">
+    <span class="stamp" id="stamp"></span>
+    <button id="refresh">刷新</button>
+    <a href="/"><button>调试台</button></a>
+    <a href="/patient.html"><button class="primary">患者端</button></a>
+  </div>
+</header>
+
+<div class="cards" id="cards"></div>
+
+<section>
+  <h2>上传摄入 <span class="tip">文件落进 data/sources，然后按 M002 流水线跑；这里看每一步跑到哪</span></h2>
+  <div class="ingest">
+    <div>
+      <div class="drop" id="drop">
+        <input type="file" id="file" accept=".md,.markdown,.html,.htm" hidden />
+        <div class="dz">把 .md / .html 拖进来，或点这里选文件</div>
+        <div class="dzn">单文件 ≤ 20MB · 只收人写的材料（source_kind=human），模型生成的一律拒</div>
+        <div class="picked" id="picked" hidden></div>
+      </div>
+      <div class="fields">
+        <label>层级 tier
+          <select id="tier">
+            <option value="base">base（可当依据）</option>
+            <option value="supplement" selected>supplement（补充）</option>
+          </select>
+        </label>
+        <label>依据 authority
+          <select id="authority">
+            <option value="guideline">guideline</option>
+            <option value="consensus" selected>consensus</option>
+            <option value="textbook">textbook</option>
+            <option value="internal">internal</option>
+            <option value="popular">popular</option>
+          </select>
+        </label>
+        <label>来源 origin
+          <select id="origin">
+            <option value="external" selected>external</option>
+            <option value="internal">internal</option>
+          </select>
+        </label>
+        <label class="grow">病种 conditions
+          <input id="conditions" value="高血压" placeholder="逗号分隔，至少一个" />
+        </label>
+        <button id="uploadBtn" class="primary" disabled>上传并摄入</button>
+      </div>
+    </div>
+    <div class="run">
+      <div class="runHd"><span>本次运行</span><span class="mono" id="runDoc"></span></div>
+      <div class="stages" id="runStages">
+        <div class="stage"><span class="dot"></span><span>等待上传</span><span class="meta"></span></div>
+      </div>
+      <div class="issues" id="runIssues">
+        <div class="issue"><span class="ic">·</span><span>上传后这里显示五个阶段的耗时，以及验收门、丢弃章节、切分/清洗告警这些体检项。</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>摄入管道 <span class="tip" id="pipeTip"></span></h2>
+  <div class="pipe" id="pipe"></div>
+</section>
+
+<section>
+  <h2>文档 <span class="tip" id="docTip"></span></h2>
+  <table class="table">
+    <thead>
+      <tr>
+        <th>标题</th><th>状态</th><th>层级 / 依据</th>
+        <th class="num">章节</th><th class="num">块</th><th></th>
+      </tr>
+    </thead>
+    <tbody id="docs"></tbody>
+  </table>
+</section>
+
+<section>
+  <h2>文件预检 <span class="tip">只读：算 sha256、查重、试切分，不入库</span></h2>
+  <div class="tool">
+    <input id="checkPath" placeholder="D:\zuomian\Work_projects\personal\data\sources\xxx.md（要在白名单目录内）" />
+    <button id="checkBtn">预检</button>
+  </div>
+  <div class="result" id="checkOut"></div>
+</section>
+
+  <footer>
+  数据来源：<code>GET /api/kb/overview</code>（只读概览，新加）、<code>GET /api/kb/docs</code>、<code>GET /api/kb/docs/:doc_id</code>。<br />
+  写操作只有两条：上传（<code>POST /api/kb/upload</code>，文件落进 <code>data/sources</code> 后转 <code>/api/kb/ingest</code>，失败会删掉刚写的文件）和续跑（<code>POST /api/kb/docs/:doc_id/resume</code>）。状态机仍由 <code>kb/state.mjs</code> 把关，这里只是按它的 <code>status_log</code> 把进度画出来。<br />
+  检索侧按 M003 规划走同进程 <code>kb/query.mjs</code>，不经 HTTP——这里只如实报「可检索视图里有多少块」，不假装能搜。
+</footer>
+
+<aside class="drawer" id="drawer">
+  <button class="close" id="drawerClose">关闭</button>
+  <h3 id="dTitle"></h3>
+  <div class="meta" id="dMeta"></div>
+  <dl class="kv" id="dKv"></dl>
+  <div class="log" id="dLog"></div>
+</aside>
+
+<script type="module" src="/kb.js"></script>
+</body>
+</html>
