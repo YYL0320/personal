@@ -1,7 +1,7 @@
 // 词典加载器：config/lexicon/*.json → 可查表 + 内容版本号
 //
 // 设计依据：docs/design/M003-知识检索-v0.1.md §3.2（词面召回率 = 词典覆盖率）、
-//          openspec/changes/knowledge-retrieval/design.md D1（切词层）、D3（版本号进 index_snapshot）
+//          openspec/changes/archive/2026-12-13-knowledge-retrieval/design.md D1（切词层）、D3（版本号进 index_snapshot）
 //
 // 三条纪律：
 //   1. 词典错了不许静默。任何一条冲突（同一写法指向两个规范词、含空白、版本号对不上）
