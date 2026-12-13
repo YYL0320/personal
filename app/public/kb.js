@@ -13,6 +13,7 @@ const el = {
   drop: $('#drop'), file: $('#file'), picked: $('#picked'),
   tier: $('#tier'), authority: $('#authority'), origin: $('#origin'), conditions: $('#conditions'),
   uploadBtn: $('#uploadBtn'), runDoc: $('#runDoc'), runStages: $('#runStages'), runIssues: $('#runIssues'),
+  qRaw: $('#qRaw'), qIntent: $('#qIntent'), qCond: $('#qCond'), searchBtn: $('#searchBtn'), sResult: $('#sResult'),
 };
 
 const STATUS_ORDER = ['received', 'normalized', 'chunked', 'indexed', 'published', 'superseded', 'retired', 'failed'];
@@ -96,7 +97,7 @@ function renderCards(ov, docs) {
   el.cards.append(
     card('库文件', fmtBytes(ov.bytes), '', `更新 ${fmtTime(ov.updatedAt)}<br />${esc(ov.dataDir || '')}`),
     card('向量模型', ov.model || '—', ov.dim ? `${ov.dim} 维` : '', bits.join(' · ')),
-    card('可检索块', String(r.inView ?? 0), '块', `视图外 ${r.outside ?? 0} · 全库 ${r.total ?? 0} · 泄漏 <b>${r.leaked ?? 0}</b>`),
+    card('可检索块', String(r.inView ?? 0), '块', `池 ${r.pool_size ?? '—'} 块 · 可用 ${r.usable ?? '—'} · 泄漏 <b>${r.leaked ?? 0}</b>`),
     card(
       '启动一致性',
       `${chk.checked ?? 0} 篇`,
@@ -148,7 +149,12 @@ function renderPipe(docs) {
 
   const na = document.createElement('div');
   na.className = 'step na';
-  na.textContent = '6. 检索（M003）未开工';
+  const r = el._retrieval || {};
+  if (r.implemented) {
+    na.textContent = `6. 检索（M003）池 ${r.pool_size ?? 0} 块`;
+  } else {
+    na.textContent = '6. 检索（M003）未就绪';
+  }
   el.pipe.appendChild(na);
 
   el.pipeTip.textContent = docs.length ? `共 ${docs.length} 篇；计数按文档当前状态，不是历史流水` : '还没有任何文档';
@@ -313,6 +319,7 @@ async function load() {
 
     el.path.textContent = `${ov.file} · ${fmtBytes(ov.bytes)}`;
     el.stamp.textContent = '读取于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    el._retrieval = ov.retrieval || {};
     renderCards(ov, docList);
     renderPipe(docList);
     renderDocs(docList);
@@ -571,5 +578,152 @@ el.checkBtn.addEventListener('click', async () => {
     el.checkBtn.disabled = false;
   }
 });
+
+// ---------- 检索调试 ----------
+const VERDICT_ZH = {
+  answer: '可答', clue: '线索', no_hit: '无命中', below_floor: '低于门槛', unavailable: '不可用', none: '无',
+};
+const PATH_ZH = { ok: '正常', degraded: '降级', unavailable: '不可用', pending: '待定', off: '关闭', unknown: '未知' };
+
+function verdictEl(v) {
+  const d = document.createElement('span');
+  d.className = 'verdict ' + (v || 'none');
+  d.textContent = VERDICT_ZH[v] || v || '—';
+  return d;
+}
+
+function pathEl(name, st) {
+  const d = document.createElement('span');
+  d.className = 'pathc ' + (st?.status || '');
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const label = document.createElement('span');
+  label.textContent = `${name} · ${PATH_ZH[st?.status] || st?.status || '—'}`;
+  if (st?.status === 'ok' && typeof st.aboveFloor === 'number') {
+    label.textContent += ` · 过线 ${st.aboveFloor}`;
+  }
+  if (typeof st?.coverage === 'number') {
+    label.textContent += ` · 覆盖 ${(st.coverage * 100).toFixed(0)}%`;
+  }
+  d.append(dot, label);
+  return d;
+}
+
+function hitEl(it) {
+  const d = document.createElement('div');
+  d.className = 'hit';
+
+  const row = document.createElement('div');
+  row.className = 'hrow';
+
+  const rid = document.createElement('span');
+  rid.className = 'rid';
+  rid.textContent = `${it.result_id} · ${it.fused_rank ?? ''}`;
+
+  const grade = document.createElement('span');
+  grade.className = 'grade ' + (it.evidence_grade || '');
+  grade.textContent = it.evidence_grade || '—';
+
+  const by = document.createElement('span');
+  by.className = 'by';
+  by.textContent = `命中 [${(it.matched_by || []).join(', ') || '—'}] · 支持 ${it.support_count ?? 0}`;
+
+  const cite = document.createElement('span');
+  const st = it.citation?.check?.status;
+  cite.className = 'cite ' + (st || '');
+  cite.textContent = { verified: '引用·verified', stale: '引用·stale', broken: '引用·broken' }[st] || '引用·—';
+
+  row.append(rid, grade, by, cite);
+
+  const tp = document.createElement('div');
+  tp.className = 'tp';
+  tp.textContent = (it.title_path || []).join(' › ');
+
+  const text = document.createElement('div');
+  text.className = 'text';
+  text.textContent = it.text || '';
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const span = it.char_span ? `${it.char_span.start}..${it.char_span.end}` : '—';
+  meta.textContent = `${it.chunk_id} · ${it.doc_id} v${it.doc_version} · ${it.tier}/${it.authority} · span ${span} · quote ${it.quote_ok ? 'ok' : 'fail'}`;
+
+  d.append(row, tp, text, meta);
+  return d;
+}
+
+async function doSearch() {
+  const raw = el.qRaw.value.trim();
+  if (!raw) return;
+  el.searchBtn.disabled = true;
+  el.sResult.textContent = '';
+  el.sResult.appendChild(document.createTextNode('检索中…'));
+
+  const condition = el.qCond.value.split(/[,，、;；\s]+/).map((s) => s.trim()).filter(Boolean);
+  const intent = el.qIntent.value;
+
+  try {
+    const r = await api('/api/kb/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw, condition, intent }),
+    });
+
+    el.sResult.textContent = '';
+
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.appendChild(verdictEl(r.verdict));
+    const meta = document.createElement('span');
+    meta.className = 'smeta';
+    meta.textContent = `池 ${r.pool_size} 块 · 可用 ${r.usable} · 两批共 ${r.batches} · ${r.elapsed_ms}ms · snapshot ${r.index_snapshot?.slice(0, 8) || '—'}`;
+    if (r.reason) meta.textContent += ` · ${r.reason}`;
+    head.appendChild(meta);
+
+    const paths = document.createElement('div');
+    paths.className = 'paths';
+    paths.appendChild(pathEl('词面', r.path_status?.lexical));
+    paths.appendChild(pathEl('语义', r.path_status?.semantic));
+
+    el.sResult.append(head, paths);
+
+    if (r.codes?.length) {
+      const codes = document.createElement('div');
+      codes.className = 'codes';
+      for (const c of r.codes) {
+        const code = document.createElement('code');
+        code.textContent = c.code + (c.detail ? `：${c.detail}` : '');
+        codes.appendChild(code);
+        codes.appendChild(document.createElement('br'));
+      }
+      el.sResult.appendChild(codes);
+    }
+
+    if (!r.results?.length) {
+      const empty = document.createElement('div');
+      empty.className = 'sempty';
+      empty.textContent = '没有返回结果（可能 no_hit / below_floor / chitchat 短路）。';
+      el.sResult.appendChild(empty);
+      return;
+    }
+
+    const hits = document.createElement('div');
+    hits.className = 'hits';
+    for (const it of r.results) hits.appendChild(hitEl(it));
+    el.sResult.appendChild(hits);
+  } catch (e) {
+    el.sResult.textContent = '';
+    const err = document.createElement('div');
+    err.className = 'sempty';
+    err.style.color = 'var(--bad)';
+    err.textContent = `检索失败（${e.stage || e.code || 'request'}）：${e.message}`;
+    el.sResult.appendChild(err);
+  } finally {
+    el.searchBtn.disabled = false;
+  }
+}
+
+el.searchBtn.addEventListener('click', doSearch);
+el.qRaw.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
 
 load();

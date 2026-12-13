@@ -165,6 +165,59 @@
   .runHd { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); display: flex; justify-content: space-between; gap: 10px; }
   .runHd .mono { text-transform: none; letter-spacing: 0; font-family: ui-monospace, Consolas, monospace; color: var(--ink-3); }
   .stages { margin-top: 12px; }
+
+  /* 检索调试 */
+  .searchbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .searchbar input {
+    flex: 1; min-width: 220px; height: 38px; padding: 0 14px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(10, 18, 16, .8); color: var(--ink);
+    font-size: 13px; font-family: inherit; outline: none;
+  }
+  .searchbar input:focus { border-color: var(--accent-dim); }
+  .searchbar select {
+    height: 38px; padding: 0 10px; border-radius: 10px; font-size: 12.5px;
+    border: 1px solid var(--line); background: rgba(10, 18, 16, .85); color: var(--ink);
+    outline: none; font-family: inherit; min-width: 88px;
+  }
+  .searchbar select:focus { border-color: var(--accent-dim); }
+  .searchbar button { flex: none; height: 38px; }
+  .sresult { margin-top: 14px; }
+  .sresult .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .verdict {
+    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .verdict.answer { color: var(--accent); border-color: var(--accent-dim); background: rgba(78, 207, 168, .12); }
+  .verdict.clue { color: var(--warn); border-color: rgba(224, 160, 84, .4); background: rgba(224, 160, 84, .1); }
+  .verdict.no_hit, .verdict.below_floor, .verdict.unavailable { color: var(--bad); border-color: rgba(224, 113, 95, .4); background: rgba(224, 113, 95, .08); }
+  .smeta { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .paths { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .pathc {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 8px;
+    font-size: 11.5px; background: var(--panel); border: 1px solid var(--line); color: var(--ink-2);
+  }
+  .pathc .dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(255, 255, 255, .18); }
+  .pathc.ok .dot { background: var(--accent); }
+  .pathc.degraded .dot { background: var(--warn); }
+  .pathc.unavailable .dot { background: var(--bad); }
+  .codes { margin-top: 10px; font-size: 11.5px; color: var(--ink-3); line-height: 1.8; }
+  .codes code { font-family: ui-monospace, Consolas, monospace; color: var(--warn); }
+  .hits { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .hit { background: rgba(10, 18, 16, .5); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .hit .hrow { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .hit .rid { font-size: 11px; color: var(--ink-3); font-family: ui-monospace, Consolas, monospace; }
+  .hit .grade { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-2); }
+  .hit .grade.clue { color: var(--warn); border-color: rgba(224, 160, 84, .4); }
+  .hit .grade.answer { color: var(--accent); border-color: var(--accent-dim); }
+  .hit .by { font-size: 11px; color: var(--ink-3); }
+  .hit .cite { margin-left: auto; font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); }
+  .hit .cite.verified { color: var(--accent); border-color: var(--accent-dim); }
+  .hit .cite.stale { color: var(--warn); border-color: rgba(224, 160, 84, .4); }
+  .hit .cite.broken { color: var(--bad); border-color: rgba(224, 113, 95, .4); }
+  .hit .tp { margin-top: 6px; font-size: 11.5px; color: var(--ink-2); }
+  .hit .text { margin-top: 8px; font-size: 12.5px; line-height: 1.75; color: var(--ink); max-height: 180px; overflow-y: auto; }
+  .hit .meta { margin-top: 8px; font-size: 11px; color: var(--ink-3); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+  .sempty { margin-top: 14px; font-size: 12.5px; color: var(--ink-3); }
   .stage { display: grid; grid-template-columns: 16px 1fr auto; gap: 8px; align-items: center; padding: 6px 0; font-size: 12.5px; color: var(--ink-3); }
   .stage + .stage { border-top: 1px dashed rgba(255, 255, 255, .06); }
   .stage .dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(255, 255, 255, .16); justify-self: center; }
@@ -258,6 +311,23 @@
 </section>
 
 <section>
+  <h2>检索调试 <span class="tip">M003 · 走 <code>retrieval/query()</code> 两批返回，这里看最终判决 + 引用三态</span></h2>
+  <div class="searchbar">
+    <input id="qRaw" placeholder="问题原文，例如：血压 150/90 要紧吗" />
+    <select id="qIntent">
+      <option value="risk">risk 风险</option>
+      <option value="howto">howto 怎么办</option>
+      <option value="dose">dose 剂量</option>
+      <option value="symptom">symptom 症状</option>
+      <option value="chitchat">chitchat 闲聊</option>
+    </select>
+    <input id="qCond" value="高血压" placeholder="病种，逗号分隔" style="max-width:130px" />
+    <button id="searchBtn" class="primary">检索</button>
+  </div>
+  <div class="sresult" id="sResult"></div>
+</section>
+
+<section>
   <h2>摄入管道 <span class="tip" id="pipeTip"></span></h2>
   <div class="pipe" id="pipe"></div>
 </section>
@@ -287,7 +357,7 @@
   <footer>
   数据来源：<code>GET /api/kb/overview</code>（只读概览，新加）、<code>GET /api/kb/docs</code>、<code>GET /api/kb/docs/:doc_id</code>。<br />
   写操作只有两条：上传（<code>POST /api/kb/upload</code>，文件落进 <code>data/sources</code> 后转 <code>/api/kb/ingest</code>，失败会删掉刚写的文件）和续跑（<code>POST /api/kb/docs/:doc_id/resume</code>）。状态机仍由 <code>kb/state.mjs</code> 把关，这里只是按它的 <code>status_log</code> 把进度画出来。<br />
-  检索侧按 M003 规划走同进程 <code>kb/query.mjs</code>，不经 HTTP——这里只如实报「可检索视图里有多少块」，不假装能搜。
+  检索侧按 M003 走同进程 <code>retrieval/query()</code>（不经 HTTP），由 <code>POST /api/kb/search</code> 收查询包转调；上面「检索调试」直接用它。
 </footer>
 
 <aside class="drawer" id="drawer">

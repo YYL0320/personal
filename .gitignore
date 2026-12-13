@@ -34,3 +34,6 @@ assets/media/
 # 形象模型与探测产物（模型用 avatar/download-models.sh 重新拉）
 avatar/models/*.vrm
 tools/probe/results/
+
+# QA 报告与证据（gstack）
+.gstack/

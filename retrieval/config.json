@@ -1,0 +1,55 @@
+{
+  "_doc": "每个值都必须带 calibrated。true = 有依据、可直接用；false = 未校准，用它会拉低判决上限（design D9/D10）。阈值类一律 false——校准集还不存在；结构性常量 true，因为它们不靠数据定。环境变量 RETRIEVAL_<KEY> 可覆盖 value，但改不动 calibrated：覆盖一个值不等于把它校准了。",
+  "items": {
+    "min_coverage": {
+      "value": 0.5,
+      "calibrated": false,
+      "basis": "M003 §3.2 定的进池门槛，但 50 正例 / 200 负例的校准集还没有，正例率未知"
+    },
+    "floor": {
+      "value": 0.62,
+      "calibrated": false,
+      "basis": "语义路进池下限。初值，M003 §12.4 的校准集到位后重定。verdict_cap 只看这一项的 calibrated（design D9）"
+    },
+    "semantic_margin": {
+      "value": 0.08,
+      "calibrated": false,
+      "basis": "degraded:lexical 时 top1-top5 分差门槛，design Open Questions 记为未校准"
+    },
+    "overlap_merge": {
+      "value": 0.6,
+      "calibrated": false,
+      "basis": "内容组重叠合并的交集占比界线。M003 §4.3 取值，无实测依据（design Open Questions）"
+    },
+    "near_duplicate": {
+      "value": 0.6,
+      "calibrated": false,
+      "basis": "同节相邻块去空白后的字符重合度。与 overlap_merge 同值是省一个配置项，不是测出来的"
+    },
+    "rrf_k": {
+      "value": 60,
+      "calibrated": true,
+      "basis": "M003 §3.5：库只有 800~1500 块，k 取 20 或 60 对 top-10 影响很小，明确不做调参实验"
+    },
+    "per_path_top_k": {
+      "value": 50,
+      "calibrated": true,
+      "basis": "M003 §3.2 词面路 top-50；语义路同额，融合前不做不等额"
+    },
+    "lexical_slow_ms": {
+      "value": 50,
+      "calibrated": true,
+      "basis": "M003 §6.2 的降级触发线（词面路 p95 > 50ms 即 degraded:lexical）。这是延迟预算划的线，不是测出来的数——10ms 是目标，50ms 是报警"
+    },
+    "top_n": {
+      "value": 10,
+      "calibrated": true,
+      "basis": "M003 §5 结果集上限"
+    },
+    "privacy": {
+      "value": "derived",
+      "calibrated": false,
+      "basis": "查询侧隐私档。M003 §12.4 仍未定，默认 derived 是待确认的取向，不是结论"
+    }
+  }
+}

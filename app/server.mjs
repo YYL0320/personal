@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, extname, dirname, normalize, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createKb } from '../kb/index.mjs';
+import { createCiter } from '../retrieval/cite.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
@@ -173,6 +174,88 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { models: MODEL, tts: { sampleRate: 24000, channels: 1, bits: 16 } });
     }
 
+    // 检索（M003）：同进程走 retrieval/query()，不经 HTTP。这里只收查询包，收字符串一律拒。
+    // 返回最终批次（第二批，含语义增量 + 最终 verdict），并给每条结果附上引用解析。
+    if (p === '/api/kb/search' && req.method === 'POST') {
+      if (!kb) {
+        return json(res, 503, {
+          error: '知识库未就绪',
+          code: 'kb_not_ready',
+          failed_stage: 'startup',
+          reason: '知识库模块没能初始化，/api/kb/* 全部不可用',
+          retryable: true,
+        });
+      }
+      let body;
+      try {
+        body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+      } catch {
+        return json(res, 400, { error: '请求体不是合法 JSON', code: 'bad_json', failed_stage: 'request' });
+      }
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return json(res, 400, { error: '检索只收查询包对象', code: 'bad_package', failed_stage: 'request' });
+      }
+
+      const t0 = performance.now();
+      const r = kb.retrieval();
+      // 批数：query() 分两批 yield，最后一批是完整结果
+      let final = null;
+      const batches = [];
+      try {
+        for await (const out of r.search(body)) {
+          batches.push(out);
+          final = out;
+        }
+      } catch (e) {
+        return json(res, 500, { error: String(e?.message || e), code: 'search_failed', failed_stage: 'search' });
+      }
+
+      // 引用解析：每条结果附 resolve + check 的结果，供前端展示「回指 + 基底三态」
+      const citer = createCiter(final?.results ?? [], { dataDir: kb.info().dataDir });
+      const results = (final?.results ?? []).map((it) => {
+        const resv = citer.resolve(it.result_id);
+        const chk = citer.check(it.result_id);
+        return {
+          result_id: it.result_id,
+          chunk_id: it.chunk_id,
+          doc_id: it.doc_id,
+          doc_version: it.doc_version,
+          tier: it.tier,
+          authority: it.authority,
+          evidence_grade: it.evidence_grade,
+          matched_by: it.matched_by,
+          fused_rank: it.fused_rank,
+          support_count: it.support_count,
+          title_path: it.title_path,
+          text: it.text,
+          text_chars: it.text.length,
+          char_span: it.char_span,
+          quote_ok: it.quote_ok,
+          citation: {
+            resolve: resv,
+            check: chk,
+          },
+        };
+      });
+
+      return json(res, 200, {
+        raw: body.raw ?? null,
+        condition: body.condition ?? [],
+        intent: body.intent ?? null,
+        verdict: final?.verdict ?? null,
+        reason: final?.reason ?? null,
+        verdict_partial: false,
+        index_snapshot: final?.index_snapshot ?? r.pool?.snapshot ?? null,
+        pool_size: r.pool?.size ?? 0,
+        usable: r.pool?.usableCount ?? 0,
+        path_status: final?.path_status ?? {},
+        codes: final?.codes ?? [],
+        results,
+        batches: batches.length,
+        elapsed_ms: Math.round(performance.now() - t0),
+      });
+    }
+
     // 知识库只读概览。db 句柄不外泄，只用 createKb 给的 query / check / info。
     // 放在 /api/kb 前面，否则会被 kb.handle 当成未知路由回 404。
     if (p === '/api/kb/overview' && req.method === 'GET') {
@@ -192,6 +275,19 @@ const server = createServer(async (req, res) => {
         embed = JSON.parse(readFileSync(join(here, '..', 'kb', 'embed', 'config.json'), 'utf8'));
       } catch {}
       const marked = Array.isArray(kb.check?.marked) ? kb.check.marked : [];
+      // 检索（M003）已落地：报真实的池大小 + 词典版本 + 可检索块数，不编
+      let retrieval = { implemented: false, ...kb.query.leakageReport() };
+      try {
+        const r = kb.retrieval();
+        retrieval = {
+          implemented: true,
+          ...kb.query.leakageReport(),
+          pool_size: r.pool?.size ?? 0,
+          usable: r.pool?.usableCount ?? 0,
+          lexicon_version: r.lexicon?.version ?? null,
+          snapshot: r.pool?.snapshot ?? null,
+        };
+      } catch {}
       return json(res, 200, {
         file: info.file,
         dataDir: info.dataDir,
@@ -208,8 +304,7 @@ const server = createServer(async (req, res) => {
           markedList: marked.slice(0, 20),
           error: kb.check?.error ?? null,
         },
-        // M003 还没开工：这里只报「可检索视图里有多少块」，不编检索能力
-        retrieval: { implemented: false, ...kb.query.leakageReport() },
+        retrieval,
       });
     }
 
