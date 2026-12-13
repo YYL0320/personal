@@ -2,11 +2,12 @@
 // Key 只在服务端，浏览器拿不到。SSE 直接透传，不做额外缓冲，避免加延迟。
 
 import { createServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile, unlink, mkdir } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
-import { join, extname, dirname, normalize } from 'node:path';
+import { join, extname, dirname, normalize, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createKb } from '../kb/index.mjs';
+import { createCiter } from '../retrieval/cite.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
@@ -171,6 +172,234 @@ const server = createServer(async (req, res) => {
 
     if (p === '/api/config') {
       return json(res, 200, { models: MODEL, tts: { sampleRate: 24000, channels: 1, bits: 16 } });
+    }
+
+    // 检索（M003）：同进程走 retrieval/query()，不经 HTTP。这里只收查询包，收字符串一律拒。
+    // 返回最终批次（第二批，含语义增量 + 最终 verdict），并给每条结果附上引用解析。
+    if (p === '/api/kb/search' && req.method === 'POST') {
+      if (!kb) {
+        return json(res, 503, {
+          error: '知识库未就绪',
+          code: 'kb_not_ready',
+          failed_stage: 'startup',
+          reason: '知识库模块没能初始化，/api/kb/* 全部不可用',
+          retryable: true,
+        });
+      }
+      let body;
+      try {
+        body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+      } catch {
+        return json(res, 400, { error: '请求体不是合法 JSON', code: 'bad_json', failed_stage: 'request' });
+      }
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return json(res, 400, { error: '检索只收查询包对象', code: 'bad_package', failed_stage: 'request' });
+      }
+
+      const t0 = performance.now();
+      const r = kb.retrieval();
+      // 批数：query() 分两批 yield，最后一批是完整结果
+      let final = null;
+      const batches = [];
+      try {
+        for await (const out of r.search(body)) {
+          batches.push(out);
+          final = out;
+        }
+      } catch (e) {
+        return json(res, 500, { error: String(e?.message || e), code: 'search_failed', failed_stage: 'search' });
+      }
+
+      // 引用解析：每条结果附 resolve + check 的结果，供前端展示「回指 + 基底三态」
+      const citer = createCiter(final?.results ?? [], { dataDir: kb.info().dataDir });
+      const results = (final?.results ?? []).map((it) => {
+        const resv = citer.resolve(it.result_id);
+        const chk = citer.check(it.result_id);
+        return {
+          result_id: it.result_id,
+          chunk_id: it.chunk_id,
+          doc_id: it.doc_id,
+          doc_version: it.doc_version,
+          tier: it.tier,
+          authority: it.authority,
+          evidence_grade: it.evidence_grade,
+          matched_by: it.matched_by,
+          fused_rank: it.fused_rank,
+          support_count: it.support_count,
+          title_path: it.title_path,
+          text: it.text,
+          text_chars: it.text.length,
+          char_span: it.char_span,
+          quote_ok: it.quote_ok,
+          citation: {
+            resolve: resv,
+            check: chk,
+          },
+        };
+      });
+
+      return json(res, 200, {
+        raw: body.raw ?? null,
+        condition: body.condition ?? [],
+        intent: body.intent ?? null,
+        verdict: final?.verdict ?? null,
+        reason: final?.reason ?? null,
+        verdict_partial: false,
+        index_snapshot: final?.index_snapshot ?? r.pool?.snapshot ?? null,
+        pool_size: r.pool?.size ?? 0,
+        usable: r.pool?.usableCount ?? 0,
+        path_status: final?.path_status ?? {},
+        codes: final?.codes ?? [],
+        results,
+        batches: batches.length,
+        elapsed_ms: Math.round(performance.now() - t0),
+      });
+    }
+
+    // 知识库只读概览。db 句柄不外泄，只用 createKb 给的 query / check / info。
+    // 放在 /api/kb 前面，否则会被 kb.handle 当成未知路由回 404。
+    if (p === '/api/kb/overview' && req.method === 'GET') {
+      if (!kb) {
+        return json(res, 503, {
+          error: '知识库未就绪',
+          code: 'kb_not_ready',
+          failed_stage: 'startup',
+          reason: '知识库模块没能初始化，/api/kb/* 全部不可用',
+          retryable: true,
+        });
+      }
+      const info = kb.info();
+      const st = await stat(info.file).catch(() => null);
+      let embed = null;
+      try {
+        embed = JSON.parse(readFileSync(join(here, '..', 'kb', 'embed', 'config.json'), 'utf8'));
+      } catch {}
+      const marked = Array.isArray(kb.check?.marked) ? kb.check.marked : [];
+      // 检索（M003）已落地：报真实的池大小 + 词典版本 + 可检索块数，不编
+      let retrieval = { implemented: false, ...kb.query.leakageReport() };
+      try {
+        const r = kb.retrieval();
+        retrieval = {
+          implemented: true,
+          ...kb.query.leakageReport(),
+          pool_size: r.pool?.size ?? 0,
+          usable: r.pool?.usableCount ?? 0,
+          lexicon_version: r.lexicon?.version ?? null,
+          snapshot: r.pool?.snapshot ?? null,
+        };
+      } catch {}
+      return json(res, 200, {
+        file: info.file,
+        dataDir: info.dataDir,
+        model: info.model,
+        dim: info.dim,
+        bytes: st ? st.size : null,
+        updatedAt: st ? st.mtimeMs : null,
+        embed: embed
+          ? { provider: embed.provider, model: embed.model, dim: embed.dim, batch: embed.batch, measured: embed.measured || null }
+          : null,
+        check: {
+          checked: kb.check?.checked ?? 0,
+          marked: marked.length,
+          markedList: marked.slice(0, 20),
+          error: kb.check?.error ?? null,
+        },
+        retrieval,
+      });
+    }
+
+    // 本地上传：文件先落进 data/sources（白名单目录），再调 /api/kb/ingest。
+    // 摄入全流程一条都不在这里重复，失败时把刚写的文件删掉，不留孤儿。
+    // 文件名走 query（不吃 multipart），body 是裸字节，前端直接发 Uint8Array。
+    if (p === '/api/kb/upload' && req.method === 'POST') {
+      if (!kb) {
+        return json(res, 503, {
+          error: '知识库未就绪',
+          code: 'kb_not_ready',
+          failed_stage: 'startup',
+          reason: '知识库模块没能初始化，/api/kb/* 全部不可用',
+          retryable: true,
+        });
+      }
+      const q = (k, d = '') => url.searchParams.get(k) ?? d;
+
+      let name = '';
+      try {
+        name = basename(decodeURIComponent(q('name', ''))).trim();
+      } catch {
+        return json(res, 400, {
+          error: '文件名不是合法 URL 编码',
+          code: 'bad_name',
+          failed_stage: 'request',
+          reason: 'name 解析失败',
+          retryable: false,
+        });
+      }
+      name = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+      if (!name || name === '.' || name === '..') name = 'upload.md';
+      if (!/\.(md|markdown|html|htm)$/i.test(name)) {
+        return json(res, 400, {
+          error: '只支持 .md / .markdown / .html / .htm',
+          code: 'bad_extension',
+          failed_stage: 'validate',
+          reason: `文件名 ${name} 的后缀不在支持范围`,
+          retryable: false,
+        });
+      }
+
+      const buf = await readBody(req, 21 * 1024 * 1024);
+      if (!buf.length) {
+        return json(res, 400, {
+          error: '上传内容为空',
+          code: 'empty_upload',
+          failed_stage: 'request',
+          reason: 'body 长度为 0',
+          retryable: false,
+        });
+      }
+      if (buf.length > 20 * 1024 * 1024) {
+        return json(res, 413, {
+          error: '文件超过 20MB 上限',
+          code: 'file_too_large',
+          failed_stage: 'validate',
+          reason: 'M002 规定单文件 20MB 上限',
+          retryable: false,
+        });
+      }
+
+      const dir = join(kb.info().dataDir, 'sources');
+      await mkdir(dir, { recursive: true });
+      const ext = extname(name);
+      let dest = join(dir, name);
+      for (let i = 2; existsSync(dest); i++) dest = join(dir, `${name.slice(0, name.length - ext.length)}-${i}${ext}`);
+
+      await writeFile(dest, buf);
+
+      const up = await fetch(`http://127.0.0.1:${PORT}/api/kb/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: dest,
+          tier: q('tier'),
+          authority: q('authority'),
+          origin: q('origin'),
+          source_kind: 'human',            // 模型生成的一律不入库，这里不给传
+          conditions: q('conditions')
+            .split(/[,，、;；\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+          ...(q('as_new_version_of') ? { as_new_version_of: q('as_new_version_of') } : {}),
+        }),
+      });
+      const text = await up.text();
+      let payload;
+      try { payload = JSON.parse(text); } catch { payload = { error: text.slice(0, 300) }; }
+
+      if (!up.ok) {
+        await unlink(dest).catch(() => {});
+        return json(res, up.status, payload);
+      }
+      return json(res, 202, { ...payload, file: dest });
     }
 
     if (p.startsWith('/api/kb')) {

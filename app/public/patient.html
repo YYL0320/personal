@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light" />
+<title>社区医生 · 慢病随访</title>
+<link rel="icon" href="data:," />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.js"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg-0: #f8f4ed;
+    --bg-1: #ece3d6;
+    --ink: #2c2a26;
+    --ink-2: #6c675e;
+    --ink-3: #9c9587;
+    --teal: #2f8f74;
+    --teal-deep: #237a62;
+    --warm: #cf5c46;
+    --card: rgba(255, 255, 255, .80);
+    --line: rgba(44, 42, 38, .09);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    background: radial-gradient(120% 82% at 50% 0%, #fffdf9 0%, var(--bg-0) 44%, var(--bg-1) 100%);
+    color: var(--ink);
+    font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+
+  /* 顶部：谁在跟你说话 */
+  .hd {
+    position: fixed; top: 0; left: 0; right: 0;
+    padding: calc(16px + env(safe-area-inset-top)) 20px 0;
+    text-align: center; pointer-events: none;
+  }
+  .who {
+    display: inline-flex; align-items: baseline; gap: 9px;
+    font-size: 15px; font-weight: 600; letter-spacing: .02em; opacity: .88;
+  }
+  .who span { font-size: 12px; font-weight: 400; color: var(--ink-3); letter-spacing: .05em; }
+
+  /* 字幕 */
+  .subs {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 172px; width: min(640px, calc(100vw - 40px));
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    pointer-events: none; text-align: center;
+    transition: bottom .28s ease;
+  }
+  body[data-mode="typing"] .subs { bottom: 248px; }
+
+  .said {
+    max-width: 100%; font-size: 13.5px; line-height: 1.5; color: var(--ink-3);
+    opacity: 0; transition: opacity .3s;
+  }
+  .said.show { opacity: 1; }
+
+  .dots {
+    display: none; gap: 5px; padding: 9px 15px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--line);
+    box-shadow: 0 8px 22px rgba(74, 58, 34, .07);
+  }
+  .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); animation: bounce 1.2s infinite; }
+  .dots i:nth-child(2) { animation-delay: .15s; }
+  .dots i:nth-child(3) { animation-delay: .3s; }
+  body[data-mode="thinking"] .dots { display: inline-flex; }
+  @keyframes bounce {
+    0%, 80%, 100% { opacity: .22; transform: translateY(0); }
+    40% { opacity: .9; transform: translateY(-3px); }
+  }
+
+  .her {
+    max-width: 100%; font-size: clamp(19px, 2.4vw, 23px); line-height: 1.66;
+    padding: 15px 21px; border-radius: 20px;
+    background: var(--card); border: 1px solid var(--line);
+    box-shadow: 0 12px 34px rgba(74, 58, 34, .09);
+    backdrop-filter: blur(14px);
+    opacity: 0; transform: translateY(5px);
+    transition: opacity .36s ease, transform .36s ease, padding .2s ease;
+  }
+  /* 没字的时候收成零高，别留一个空白气泡 */
+  .her:not(.show) {
+    padding-top: 0; padding-bottom: 0;
+    background: transparent; border-color: transparent; box-shadow: none;
+  }
+  .her.show { opacity: 1; transform: none; }
+  .her.err { color: var(--warm); font-size: 15px; line-height: 1.6; }
+
+  /* 底部：只有一个按钮 */
+  .dock {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(26px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+    transition: bottom .28s ease;
+  }
+  body[data-mode="typing"] .dock { bottom: calc(112px + env(safe-area-inset-bottom)); }
+
+  .talk {
+    position: relative; width: 94px; height: 94px; border-radius: 50%;
+    border: none; cursor: pointer; display: grid; place-items: center;
+    color: #fff; touch-action: none;
+    background: radial-gradient(circle at 38% 30%, #43a98a, var(--teal-deep) 72%);
+    box-shadow: 0 14px 30px rgba(35, 122, 98, .26), inset 0 1px 0 rgba(255, 255, 255, .34);
+    transition: transform .14s ease, box-shadow .22s ease, background .22s ease;
+  }
+  .talk:hover { filter: brightness(1.04); }
+  .talk:active, .talk.on { transform: scale(.94); }
+  .talk[disabled] { opacity: .45; cursor: default; }
+  .talk svg { width: 30px; height: 30px; }
+
+  /* 在听：按钮转暖色 + 一圈呼吸环 */
+  body[data-mode="listening"] .talk {
+    background: radial-gradient(circle at 38% 30%, #e88a6f, var(--warm) 72%);
+    box-shadow: 0 14px 30px rgba(207, 92, 70, .27), inset 0 1px 0 rgba(255, 255, 255, .34);
+  }
+  .talk::before {
+    content: ''; position: absolute; inset: -9px; border-radius: 50%;
+    border: 2px solid rgba(207, 92, 70, .5); opacity: 0; transform: scale(.92);
+  }
+  body[data-mode="listening"] .talk::before { animation: ring 1.5s ease-out infinite; }
+  @keyframes ring {
+    0% { transform: scale(.94); opacity: .55; }
+    100% { transform: scale(1.24); opacity: 0; }
+  }
+
+  .hint { font-size: 13.5px; letter-spacing: .04em; color: var(--ink-2); height: 18px; }
+
+  .ghost {
+    position: fixed; right: 16px;
+    bottom: calc(24px + env(safe-area-inset-bottom));
+    height: 40px; padding: 0 14px; border-radius: 12px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, .72);
+    color: var(--ink-2); font-size: 13px; cursor: pointer;
+    backdrop-filter: blur(8px); transition: bottom .28s ease, background .15s;
+  }
+  .ghost:hover { background: #fff; }
+  body[data-mode="typing"] .ghost { bottom: calc(110px + env(safe-area-inset-bottom)); }
+
+  /* 打字兜底 */
+  .sheet {
+    position: fixed; left: 50%; transform: translate(-50%, 140%);
+    bottom: 0; width: min(640px, 100vw);
+    padding: 12px 16px calc(14px + env(safe-area-inset-bottom));
+    display: flex; gap: 9px;
+    background: rgba(255, 252, 246, .96); border-top: 1px solid var(--line);
+    box-shadow: 0 -8px 28px rgba(74, 58, 34, .07);
+    transition: transform .3s cubic-bezier(.2, .8, .2, 1);
+  }
+  .sheet.show { transform: translate(-50%, 0); }
+  .sheet input {
+    flex: 1; height: 46px; padding: 0 15px; border-radius: 13px;
+    border: 1px solid var(--line); background: #fff;
+    color: var(--ink); font-size: 16px; outline: none;
+  }
+  .sheet input:focus { border-color: rgba(47, 143, 116, .5); }
+  .sheet button {
+    height: 46px; padding: 0 20px; border-radius: 13px; border: none;
+    background: var(--teal-deep); color: #fff; font-size: 14.5px; cursor: pointer;
+  }
+
+  #boot {
+    position: fixed; inset: 0; z-index: 9; display: grid; place-items: center;
+    background: var(--bg-0); transition: opacity .45s;
+  }
+  #boot .bt { font-size: 14px; color: var(--ink-2); text-align: center; }
+  #boot .bar { width: 160px; height: 2px; margin: 14px auto 0; border-radius: 2px; overflow: hidden; background: rgba(44, 42, 38, .1); }
+  #boot .bar i { display: block; height: 100%; width: 0; background: var(--teal); transition: width .4s; }
+
+  @media (max-width: 720px) {
+    .subs { bottom: 162px; }
+    .talk { width: 88px; height: 88px; }
+    .who span { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dots i, .talk::before { animation: none; }
+    .her, .subs, .dock, .sheet, .ghost { transition-duration: .01ms; }
+  }
+</style>
+</head>
+<body data-mode="idle">
+
+<div id="stage"></div>
+
+<div class="hd">
+  <div class="who">社区医生<span>高血压 · 慢病随访</span></div>
+</div>
+
+<div class="subs">
+  <div class="said" id="said"></div>
+  <div class="dots"><i></i><i></i><i></i></div>
+  <div class="her" id="line" aria-live="polite"></div>
+</div>
+
+<div class="dock">
+  <button class="talk" id="talk" disabled aria-label="按住说话">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+    </svg>
+  </button>
+  <div class="hint" id="hint">正在准备…</div>
+</div>
+
+<button class="ghost" id="typeBtn">打字</button>
+
+<div class="sheet" id="sheet">
+  <input id="typeInput" placeholder="不方便说话就直接打字" autocomplete="off" />
+  <button id="typeSend">发送</button>
+</div>
+
+<div id="boot"><div><div class="bt" id="bootText">正在准备…</div><div class="bar"><i id="bootBar"></i></div></div></div>
+
+<script type="module" src="/patient.js"></script>
+</body>
+</html>

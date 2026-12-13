@@ -16,6 +16,9 @@ import { normalize } from './normalize.mjs';
 import { structure } from './structure.mjs';
 import { chunk } from './chunk.mjs';
 import { AUTHORITIES, TIERS, ORIGINS, SOURCE_KINDS } from './registration.mjs';
+// 检索层（M003）。只依赖 kb 的叶子模块（query/basis/embed/client），不依赖本文件，
+// 所以这里可以安全地静态 import，不形成环。
+import { getLexicon, getConfig as getRetrievalConfig, poolFromDb, query as queryRetrieval } from '../retrieval/index.mjs';
 
 export {
   createContext,
@@ -61,10 +64,45 @@ export function createKb(opts = {}) {
     DELIVERY_FIELDS: query.DELIVERY_FIELDS,
   };
 
+  // 检索侧（M003）。pool 单例惰性建在 ctx.h 上，复用同一个 db 句柄——
+  // 检索消费走同进程 import，不经 HTTP（design D10）。倒排索引按池做 WeakMap 缓存，
+  // 池必须由上层建好复用：这里建一次，每次检索 query 都传同一个 pool。
+  let _pool = null;
+  let _retrieval = null;
+  function retrieval() {
+    if (!_retrieval) {
+      const lexicon = getLexicon();
+      const config = getRetrievalConfig();
+      _pool = poolFromDb(ctx.h, {
+        condition: [],
+        dataDir: ctx.dataDir,
+        lexiconVersion: lexicon.version,
+      });
+      _retrieval = {
+        lexicon,
+        config,
+        pool: _pool,
+        /** 检索入口：把 query() 的 opts 预绑定到本库的 pool/lexicon/config/dataDir，调用方只传查询包 */
+        search: (input, o = {}) =>
+          queryRetrieval(input, {
+            pool: _pool,
+            lexicon,
+            config,
+            dataDir: ctx.dataDir,
+            logDir: o.logDir ?? ctx.dataDir,
+            sessionId: o.sessionId ?? null,
+          }),
+      };
+    }
+    return _retrieval;
+  }
+
   return {
     handle: createKbApi(ctx),
     query: boundQuery,
     check,
     info: () => ({ file: ctx.h.file, dataDir: ctx.dataDir, model: ctx.config.model, dim: ctx.config.dim }),
+    /** 检索能力（惰性初始化）。返回 { lexicon, config, pool, search }。 */
+    retrieval,
   };
 }
