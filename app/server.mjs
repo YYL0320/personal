@@ -26,6 +26,13 @@ if (existsSync(envFile)) {
 const API = process.env.MIMO_BASE_URL || 'https://api.xiaomimimo.com/v1';
 const KEY = process.env.MIMO_API_KEY;
 const PORT = Number(process.env.PORT || 5180);
+// 默认只听回环：调试台里有重放入口，不能顺手暴露到局域网（`M007` §8 / tasks 5.2）
+const HOST = process.env.HOST || '127.0.0.1';
+// 重放端点只在开发模式开；没开时一律 404，连「有没有这个路由」都不告诉外部
+const HARNESS_DEV = process.env.HARNESS_DEV === '1';
+const PATIENT_DB = process.env.PATIENT_DB_PATH || join(here, '..', 'data', 'patient.sqlite');
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const isLocalReq = (req) => LOOPBACK.has(req.socket?.remoteAddress ?? '');
 
 if (!KEY) {
   console.error('缺少 MIMO_API_KEY。在 app/.env 里写 MIMO_API_KEY=sk-xxx');
@@ -76,6 +83,151 @@ async function readBody(req, limit = 24 * 1024 * 1024) {
     chunks.push(c);
   }
   return Buffer.concat(chunks);
+}
+
+// ---------------------------------------------------------------- Agent harness 调试台（tasks 5.2）
+
+const parseJson = (s) => {
+  if (!s) return null;
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+};
+
+/** 患者库按需打开：没跑过回合就不建库（调试台不该有副作用）。 */
+async function withPatientStore(fn) {
+  if (!existsSync(PATIENT_DB)) return { ok: true, empty: true, note: '患者库还没建（先跑一回合）' };
+  const pdb = await import('../runtime/db.mjs');
+  const { createStore } = await import('../runtime/store.mjs');
+  const h = pdb.open(PATIENT_DB);
+  const store = createStore(h);
+  try {
+    return await fn({ pdb, h, store });
+  } finally {
+    pdb.close(h);
+  }
+}
+
+async function harnessState(req) {
+  const { replayTurn } = await import('../tools/replay.mjs');
+  const { loadConfig } = await import('../runtime/config.mjs');
+  const { createToolRunner } = await import('../runtime/tools.mjs');
+  const config = loadConfig();
+
+  return withPatientStore(async ({ pdb, h, store }) => {
+    const turn = pdb.one(h, 'SELECT * FROM turns ORDER BY created_at DESC, turn_no DESC LIMIT 1');
+    if (!turn) return { ok: true, empty: true, turn: null, note: '还没有落库的回合' };
+
+    const session = store.getSession(turn.session_id);
+    const rep = await replayTurn({ h, config, store, turn_id: turn.id });
+    const runner = createToolRunner({ store, session_id: session.id, patient_id: session.patient_id });
+    const windowName = rep.progress?.window ?? 'W_BASE';
+    const isLegacy = String(rep.version ?? '').startsWith('legacy');
+    const tools = isLegacy
+      ? []
+      : runner.visibleTools(windowName).map((t) => ({
+          name: t.function.name,
+          strict: t.function.strict === true,
+          description: t.function.description,
+        }));
+    const calls = pdb.all(h, 'SELECT * FROM turn_tool_calls WHERE turn_id = ? ORDER BY seq', turn.id);
+
+    return {
+      ok: true,
+      session: { id: session.id, patient_id: session.patient_id, status: session.status },
+      turn: {
+        id: turn.id,
+        turn_no: turn.turn_no,
+        pack_hash: turn.pack_hash,
+        prompt_version: turn.prompt_version,
+        latency_ms: turn.latency_ms,
+        error_code: turn.error_code,
+        verdict: turn.verdict,
+        health: turn.health,
+        committed_at: turn.committed_at,
+        trace_id: turn.trace_id,
+        usage: parseJson(turn.usage_json),
+      },
+      model: rep.model,
+      tokens: rep.tokens,
+      slots: rep.slots,
+      progress: rep.progress,
+      tools,
+      tool_calls: calls.map((r) => ({
+        seq: r.seq,
+        actor: r.actor,
+        tool: r.tool,
+        code: r.code,
+        ms: r.ms,
+        window: r.window,
+        partial: Boolean(r.partial),
+        cached: Boolean(r.cached),
+        finish_reason: r.finish_reason,
+      })),
+      // 只读展示「重算 hash 对不对」，不在这里触发任何写入
+      hash: { match: rep.ok, legacy_limited: rep.legacy_limited, diff_slots: rep.diff_slots },
+      replay: { dev: HARNESS_DEV, local: isLocalReq(req) },
+    };
+  });
+}
+
+/**
+ * 重放上一回合：重算 pack 对 hash，并把该回合重新走一遍 `flow_commit_turn`。
+ *
+ * 为什么要走 ToolRunner：`M007` §10.1 第 5 条——重放不许新增绕过执行环的写入口；
+ * 幂等键在 `(session_id, turn_no)` 上，点两次只落一条（未提交回合第一次补提交，第二次 duplicate）。
+ */
+async function harnessReplay(body) {
+  const { replayTurn } = await import('../tools/replay.mjs');
+  const { loadConfig } = await import('../runtime/config.mjs');
+  const { createToolRunner } = await import('../runtime/tools.mjs');
+  const config = loadConfig();
+  const turnId = body?.turn_id ?? null;
+
+  return withPatientStore(async ({ pdb, h, store }) => {
+    const turn = turnId
+      ? pdb.one(h, 'SELECT * FROM turns WHERE id = ?', turnId)
+      : pdb.one(h, 'SELECT * FROM turns ORDER BY created_at DESC, turn_no DESC LIMIT 1');
+    if (!turn) return { ok: false, status: 404, error: '找不到回合' };
+
+    const rep = await replayTurn({ h, config, store, turn_id: turn.id });
+    const runner = createToolRunner({ store, session_id: turn.session_id, patient_id: store.getSession(turn.session_id)?.patient_id });
+    const env = await runner.call({
+      name: 'flow_commit_turn',
+      args: {
+        session_id: turn.session_id,
+        turn_no: turn.turn_no,
+        turn_id: turn.id,
+        spoken_text: turn.spoken_text,
+        pack_hash: turn.pack_hash,
+        prompt_version: turn.prompt_version,
+        latency_ms: turn.latency_ms,
+        error_code: turn.error_code,
+        trace_id: turn.trace_id,
+        retrieval: parseJson(turn.retrieval_json),
+        usage: parseJson(turn.usage_json),
+      },
+      turn_id: turn.id,
+    });
+
+    return {
+      ok: env.ok,
+      status: env.ok ? 200 : 500,
+      turn: { id: turn.id, turn_no: turn.turn_no },
+      duplicate: Boolean(env.data?.duplicate),
+      writes: env.ok && !env.data?.duplicate ? 1 : 0,
+      replayed_hash: rep.replayed_hash,
+      stored_hash: rep.stored_hash,
+      hash_match: rep.ok,
+      legacy_limited: rep.legacy_limited,
+      diff_slots: rep.diff_slots,
+      tool_calls: rep.tool_calls.length,
+      code: env.code,
+      message: env.message,
+    };
+  });
 }
 
 // 把 MiMo 的 SSE 原样转发给浏览器，边到边发
@@ -174,6 +326,26 @@ const server = createServer(async (req, res) => {
 
     if (p === '/api/config') {
       return json(res, 200, { models: MODEL, tts: { sampleRate: 24000, channels: 1, bits: 16 } });
+    }
+
+    // ---------- Agent harness 调试台（只读台 + 重放，`M007` §8 / tasks 5.2）----------
+    if (p === '/api/harness/state' && req.method === 'GET') {
+      const out = await harnessState(req);
+      return json(res, 200, out);
+    }
+
+    if (p === '/api/harness/replay' && req.method === 'POST') {
+      // 未开开发模式：404，与「没有这个路由」完全一样，连提示都不给
+      if (!HARNESS_DEV) return json(res, 404, { error: 'not found' });
+      if (!isLocalReq(req)) return json(res, 403, { error: 'local only' });
+      let body = null;
+      try {
+        body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON' });
+      }
+      const out = await harnessReplay(body);
+      return json(res, out.status ?? 200, out);
     }
 
     // 检索（M003）：同进程走 retrieval/query()，不经 HTTP。这里只收查询包，收字符串一律拒。
@@ -453,7 +625,11 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`数字人 app  →  http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`数字人 app  →  http://${HOST}:${PORT}`);
   console.log(`  LLM ${MODEL.llm} | ASR ${MODEL.asr} | TTS ${MODEL.tts}`);
+  if (HOST !== '127.0.0.1' && HOST !== 'localhost') console.log(`  ⚠ 已绑定 ${HOST}：调试台重放端点会随 HOST 暴露（需 HARNESS_DEV=1 才真正开启）`);
 });
+
+// 给验收脚本用：`server.address().address` 是「默认只绑回环」的直接证据（tasks 5.2）
+export { server };

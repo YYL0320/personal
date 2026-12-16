@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Harness · 回合上下文与工具往返</title>
+<link rel="icon" href="data:," />
+<style>
+  :root {
+    --bg-0: #0e1413;
+    --bg-1: #16211f;
+    --panel: rgba(18, 28, 26, .78);
+    --ink: #eef4f2;
+    --ink-2: #9fb3ad;
+    --ink-3: #6b827c;
+    --accent: #4ecfa8;
+    --accent-dim: #2b6b58;
+    --warn: #e0a054;
+    --bad: #e0715f;
+    --line: rgba(255, 255, 255, .10);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: radial-gradient(120% 80% at 50% -10%, #23332f 0%, #16211f 42%, #0e1413 80%);
+    color: var(--ink);
+    font-family: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 26px clamp(16px, 4vw, 44px) 60px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .kicker { font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+  h1 { font-size: 19px; font-weight: 600; margin: 6px 0 0; letter-spacing: .01em; }
+  .path { margin-top: 6px; font-size: 11.5px; color: var(--ink-3); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; word-break: break-all; }
+  .actions { display: flex; align-items: center; gap: 10px; }
+  .stamp { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  button {
+    font: inherit; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+    background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+    border-radius: 10px; padding: 7px 13px; transition: background .15s, color .15s, border-color .15s;
+  }
+  button:hover { background: rgba(255, 255, 255, .10); color: var(--ink); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  .banner { margin: 18px 0 0; padding: 12px 15px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--panel); font-size: 12.5px; color: var(--ink-2); line-height: 1.6; }
+  .banner.bad { border-color: rgba(224, 113, 95, .45); color: var(--bad); }
+  .banner.warn { border-color: rgba(224, 160, 84, .40); color: var(--warn); }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 18px; }
+  .card { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 11px 13px; min-width: 0; }
+  .card .k { font-size: 10.5px; letter-spacing: .10em; text-transform: uppercase; color: var(--ink-3); }
+  .card .v { margin-top: 5px; font-size: 13px; color: var(--ink); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    word-break: break-all; font-variant-numeric: tabular-nums; }
+  .card .v.sm { font-size: 11.5px; color: var(--ink-2); }
+  .ok { color: var(--accent); }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+
+  .grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+  @media (max-width: 980px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+  .panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); overflow: hidden; }
+  .panel > h2 { margin: 0; padding: 12px 15px; font-size: 12px; letter-spacing: .10em; text-transform: uppercase;
+    color: var(--ink-2); font-weight: 600; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 10px; }
+  .panel > h2 .n { color: var(--ink-3); font-weight: 500; letter-spacing: 0; text-transform: none; }
+  .panel-body { padding: 6px 15px 14px; }
+
+  .slot { padding: 9px 0; border-bottom: 1px dashed var(--line); }
+  .slot:last-child { border-bottom: 0; }
+  .slot .head { display: flex; align-items: baseline; gap: 9px; }
+  .slot .id { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 12px; color: var(--accent); }
+  .slot .title { font-size: 12.5px; color: var(--ink); }
+  .slot .tok { margin-left: auto; font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .slot .tok.over { color: var(--warn); }
+  .slot details { margin-top: 6px; }
+  .slot summary { font-size: 11.5px; color: var(--ink-3); cursor: pointer; }
+  pre { margin: 7px 0 0; padding: 10px 12px; background: rgba(0, 0, 0, .28); border: 1px solid var(--line);
+    border-radius: 9px; font-size: 11.5px; line-height: 1.55; color: var(--ink-2); white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; max-height: 320px; overflow: auto; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--ink-3); font-weight: 500; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; }
+  td { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+  td.mono { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; color: var(--ink); }
+  tr:last-child td { border-bottom: 0; }
+
+  .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; font-size: 12px; }
+  .kv .k { color: var(--ink-3); }
+  .kv .v { color: var(--ink); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; word-break: break-all; }
+
+  .empty { padding: 16px 0; font-size: 12.5px; color: var(--ink-3); }
+  .tool { padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 12px; }
+  .tool:last-child { border-bottom: 0; }
+  .tool .name { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; color: var(--ink); }
+  .tool .desc { color: var(--ink-3); margin-top: 3px; line-height: 1.5; }
+  .chip { display: inline-block; margin-left: 7px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line);
+    font-size: 10px; color: var(--ink-3); vertical-align: middle; }
+  .replay-out { margin-top: 10px; font-size: 12px; color: var(--ink-2); line-height: 1.6; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="kicker">Agent Harness · Read only</div>
+      <h1>一回合的上下文、工具往返与预算</h1>
+      <div class="path">GET /api/harness/state　·　POST /api/harness/replay（HARNESS_DEV=1 且本机）</div>
+    </div>
+    <div class="actions">
+      <span class="stamp" id="stamp">—</span>
+      <button id="refresh" type="button">刷新</button>
+      <button id="replay" type="button" disabled title="需要最近一条回合">重放上一回合</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner">正在读取最近一回合…</div>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>PromptPack 槽位 <span class="n" id="slot-count"></span></h2>
+      <div class="panel-body" id="slots"><div class="empty">暂无数据</div></div>
+    </section>
+
+    <div style="display:flex; flex-direction:column; gap:14px; min-width:0;">
+      <section class="panel">
+        <h2>P11 进度与额度 <span class="n">模型看到的</span></h2>
+        <div class="panel-body" id="p11"><div class="empty">暂无数据</div></div>
+      </section>
+
+      <section class="panel">
+        <h2>tools[] <span class="n" id="tool-count"></span></h2>
+        <div class="panel-body" id="tools"><div class="empty">暂无数据</div></div>
+      </section>
+
+      <section class="panel">
+        <h2>工具往返与审计 <span class="n" id="call-count"></span></h2>
+        <div class="panel-body" id="calls"><div class="empty">本回合没有工具调用</div></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="replay-out" id="replay-out"></div>
+
+<script>
+(() => {
+  let state = null;
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const num = (v) => (v == null || v === '' ? '—' : Number(v).toLocaleString('zh-CN'));
+  const ms = (v) => (v == null ? '—' : v + 'ms');
+
+  function setBanner(text, tone) {
+    const el = $('banner');
+    el.textContent = text;
+    el.className = 'banner' + (tone ? ' ' + tone : '');
+  }
+
+  function cards(s) {
+    const t = s.turn || {};
+    const p = s.progress || {};
+    const b = p.budget || {};
+    const items = [
+      ['会话', s.session?.id ?? '—'],
+      ['回合', t.turn_no == null ? '—' : '#' + t.turn_no],
+      ['pack_hash', t.pack_hash ?? '—'],
+      ['提示词版本', t.prompt_version ?? '—'],
+      ['模型', s.model ?? '—'],
+      ['窗口', p.window ?? '—'],
+      ['首字', ms(t.latency_ms)],
+      ['额度 模型/工具/检索/窗口', [b.model_left, b.tool_left, b.search_left, b.window_left].map((x) => (x == null ? '?' : x)).join(' / ')],
+      ['error_code', t.error_code ?? '无'],
+    ];
+    return items
+      .map(([k, v]) => {
+        const tone = k === 'error_code' && v !== '无' ? ' bad' : '';
+        return '<div class="card"><div class="k">' + esc(k) + '</div><div class="v' + tone + '">' + esc(v) + '</div></div>';
+      })
+      .join('');
+  }
+
+  function slots(s) {
+    const list = s.slots || [];
+    $('slot-count').textContent = list.length ? list.length + ' 个槽 · 合计 ' + num(s.tokens) + ' token' : '';
+    if (!list.length) {
+      $('slots').innerHTML = '<div class="empty">这个回合没有 pack 快照（legacy 回合的 P9 原文当时在提示词里，没单独落库）。</div>';
+      return;
+    }
+    $('slots').innerHTML = list
+      .map((sl) => {
+        const over = sl.budget != null && sl.tokens != null && sl.tokens > sl.budget;
+        return (
+          '<div class="slot">' +
+          '<div class="head"><span class="id">' + esc(sl.id) + '</span><span class="title">' + esc(sl.title ?? '') + '</span>' +
+          '<span class="tok' + (over ? ' over' : '') + '">' + num(sl.tokens) + (sl.budget != null ? ' / ' + num(sl.budget) : '') + ' tok</span></div>' +
+          '<details' + (sl.id === 'P11' ? ' open' : '') + '><summary>内容</summary><pre>' + esc(sl.content ?? '') + '</pre></details>' +
+          '</div>'
+        );
+      })
+      .join('');
+  }
+
+  function p11(s) {
+    const p = s.progress;
+    if (!p) {
+      $('p11').innerHTML = '<div class="empty">这个回合没有记进度快照。</div>';
+      return;
+    }
+    const b = p.budget || {};
+    const rows = [
+      ['intent', p.intent],
+      ['当前步', p.step],
+      ['第几问', p.ask_no],
+      ['已填', Array.isArray(p.slots_filled) && p.slots_filled.length ? p.slots_filled.join('、') : '—'],
+      ['窗口', p.window],
+      ['回读候选', p.reading_candidate ? p.reading_candidate.systolic + '/' + p.reading_candidate.diastolic : '—'],
+      ['ungrounded', String(Boolean(p.ungrounded))],
+      ['剩余额度', '模型 ' + (b.model_left ?? '?') + ' / 工具 ' + (b.tool_left ?? '?') + ' / 检索 ' + (b.search_left ?? '?') + ' / 窗口 ' + (b.window_left ?? '?')],
+      ['未落库', Array.isArray(p.unlanded_writes) && p.unlanded_writes.length ? p.unlanded_writes.map((w) => w.kind + '×' + w.count).join('、') : '—'],
+    ];
+    $('p11').innerHTML =
+      '<div class="kv">' +
+      rows.map(([k, v]) => '<div class="k">' + esc(k) + '</div><div class="v">' + esc(v ?? '—') + '</div>').join('') +
+      '</div>';
+  }
+
+  function tools(s) {
+    const list = s.tools || [];
+    $('tool-count').textContent = list.length ? list.length + ' 个可见' : '';
+    if (!list.length) {
+      $('tools').innerHTML = '<div class="empty">这个回合的窗口里没有工具。</div>';
+      return;
+    }
+    $('tools').innerHTML = list
+      .map(
+        (t) =>
+          '<div class="tool"><span class="name">' + esc(t.name) + '</span>' +
+          '<span class="chip">' + (t.strict ? 'strict' : '本地校验') + '</span>' +
+          '<div class="desc">' + esc(t.description ?? '') + '</div></div>'
+      )
+      .join('');
+  }
+
+  function calls(s) {
+    const rows = s.tool_calls || [];
+    $('call-count').textContent = rows.length ? rows.length + ' 次调用' : '';
+    if (!rows.length) {
+      $('calls').innerHTML = '<div class="empty">本回合没有工具调用（模型直接成话）。</div>';
+      return;
+    }
+    $('calls').innerHTML =
+      '<table><thead><tr><th>seq</th><th>actor</th><th>tool</th><th>code</th><th>ms</th><th>window</th><th>标记</th></tr></thead><tbody>' +
+      rows
+        .map((r) => {
+          const flags = [r.partial ? 'partial' : null, r.cached ? 'cached' : null].filter(Boolean).join(' · ');
+          const tone = r.code === 'ok' || r.code == null ? '' : ' bad';
+          return (
+            '<tr><td>' + esc(r.seq) + '</td><td>' + esc(r.actor) + '</td>' +
+            '<td class="mono">' + esc(r.tool) + '</td>' +
+            '<td class="' + tone.trim() + '">' + esc(r.code ?? 'ok') + '</td>' +
+            '<td>' + ms(r.ms) + '</td><td>' + esc(r.window ?? '—') + '</td><td>' + esc(flags || '—') + '</td></tr>'
+          );
+        })
+        .join('') +
+      '</tbody></table>';
+  }
+
+  function render(s) {
+    state = s;
+    $('stamp').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+
+    if (s.empty) {
+      $('cards').innerHTML = '';
+      const note = '<div class="empty">' + esc(s.note || '还没有落库的回合') + '</div>';
+      $('slots').innerHTML = note;
+      $('p11').innerHTML = note;
+      $('tools').innerHTML = note;
+      $('calls').innerHTML = note;
+      $('slot-count').textContent = '';
+      $('tool-count').textContent = '';
+      $('call-count').textContent = '';
+      setBanner(s.note || '还没有落库的回合', 'warn');
+      $('replay').disabled = true;
+      return;
+    }
+
+    $('cards').innerHTML = cards(s);
+    slots(s);
+    p11(s);
+    tools(s);
+    calls(s);
+
+    const t = s.turn || {};
+    const bits = [];
+    bits.push(t.turn_no == null ? '还没有落库的回合' : '回合 #' + t.turn_no + '（' + (t.prompt_version ?? '未知版本') + '）');
+    if (t.pack_hash) bits.push('pack_hash ' + String(t.pack_hash).slice(0, 12) + '…');
+    if (t.error_code) bits.push('error_code=' + t.error_code);
+    if (s.replay && s.replay.dev === false) bits.push('重放需要 HARNESS_DEV=1');
+    setBanner(bits.join('　·　'), t.error_code ? 'warn' : '');
+    $('replay').disabled = !t.id || !(s.replay ? s.replay.dev !== false : true);
+    $('replay').title = $('replay').disabled ? '需要最近一条回合，且 HARNESS_DEV=1' : '重放上一回合（走同一个 ToolRunner，靠幂等键去重）';
+  }
+
+  async function load() {
+    $('refresh').disabled = true;
+    try {
+      const res = await fetch('/api/harness/state', { headers: { accept: 'application/json' } });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setBanner('读取失败：HTTP ' + res.status + (data && data.error ? '（' + data.error + '）' : ''), 'bad');
+        return;
+      }
+      render(data);
+    } catch (e) {
+      setBanner('读不到 /api/harness/state：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      $('refresh').disabled = false;
+    }
+  }
+
+  async function replay() {
+    const turnId = state && state.turn && state.turn.id;
+    if (!turnId) return;
+    $('replay').disabled = true;
+    $('replay-out').textContent = '重放中…';
+    try {
+      const res = await fetch('/api/harness/replay', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ turn_id: turnId }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.status === 404) {
+        $('replay-out').textContent = '重放不可用：HARNESS_DEV 未开（返回 404），本页不会触发任何写入。';
+      } else if (!res.ok) {
+        $('replay-out').textContent = '重放失败：HTTP ' + res.status + (data && data.error ? '（' + data.error + '）' : '');
+      } else {
+        const bits = [];
+        bits.push(data.duplicate ? '幂等命中：这一回合之前重放过，没有产生新的写入' : '重放完成');
+        if (data.turn && data.turn.id) bits.push('回合 ' + data.turn.id);
+        if (data.writes != null) bits.push('写入 ' + data.writes + ' 条');
+        if (data.replayed_hash) bits.push('重算 hash ' + String(data.replayed_hash).slice(0, 12) + '…');
+        $('replay-out').textContent = bits.join('　·　');
+      }
+    } catch (e) {
+      $('replay-out').textContent = '重放请求失败：' + (e && e.message ? e.message : e);
+    } finally {
+      $('replay').disabled = false;
+      await load();
+    }
+  }
+
+  $('refresh').addEventListener('click', load);
+  $('replay').addEventListener('click', replay);
+  load();
+})();
+</script>
+</body>
+</html>

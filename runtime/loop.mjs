@@ -1,0 +1,815 @@
+// legacy 回合循环（步骤 0 预取路径）：A7 组装 → K1 检索 → M1 决策 → M2 成话 → A9 自检 → A12 落库。
+//
+// 顺序是这一步的全部意义：**检索先发，模型后发**。步骤 3 切到「模型决定查不查」之后，
+// 这条路径就是 `HARNESS_TOOL_LOOP=off` 的回滚目标（`M007` §7.0）。
+//
+// 不在这里做的事（步骤 0 的登记缺口）：闸门 1/2、开场白、30 分钟编排、真实 ASR/TTS。
+
+import { buildLegacyPack, renderLegacyMessages, summarizePack, buildV2Pack, renderV2Messages, compactToolMessages } from './prompt.mjs';
+import { buildToolResultMessages } from './transport.mjs';
+import { createBudget } from './budget.mjs';
+
+// A9 只拦最硬的两类：自拟剂量、下诊断结论（规则内容在步骤 2 才进 config）
+const SELF_CHECK_RULES = [
+  { code: 'dose', re: /\d+\s*(mg|毫克|片|粒|毫升|ml)/i },
+  { code: 'diagnosis', re: /确诊为|肯定是|一定是|你就是[^，。]{0,6}病/ },
+];
+
+export const FALLBACK_LINE = '这个问题我把握不大，建议您问一下给您看病的医生。';
+
+/** @returns {{blocked:boolean, code:string|null, text:string}} */
+export function a9Selfcheck(text, fallback = FALLBACK_LINE) {
+  const hit = SELF_CHECK_RULES.find((r) => r.re.test(text));
+  if (!hit) return { blocked: false, code: null, text };
+  // 兜底话术可以按 config 分档（`dose` / `diagnosis`）；legacy 不传就还是那一句
+  const line = typeof fallback === 'string' ? fallback : (fallback?.[hit.code] ?? FALLBACK_LINE);
+  return { blocked: true, code: hit.code, text: line };
+}
+
+/** legacy 的 M1 输出协议：一行 JSON，`action` 只有 tool / speak。 */
+export function parseLegacyDecision(content) {
+  const raw = (content ?? '').trim();
+  if (!raw) return { action: 'speak', text: '' };
+  const jsonText = raw.startsWith('{') ? raw : (raw.match(/\{[\s\S]*\}/)?.[0] ?? '');
+  if (jsonText) {
+    try {
+      const j = JSON.parse(jsonText);
+      if (j.action === 'tool' && j.tool) return { action: 'tool', tool: String(j.tool), args: j.args ?? {} };
+      if (j.action === 'speak') return { action: 'speak', text: String(j.text ?? '') };
+    } catch {
+      /* 落到下面当普通文本 */
+    }
+  }
+  // 模型没按协议来：把原话当要说的内容，别让患者听到一段 JSON
+  return { action: 'speak', text: raw };
+}
+
+const mergeUsage = (calls) => {
+  const out = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0 };
+  for (const c of calls) {
+    const u = c.usage;
+    if (!u) continue;
+    out.prompt_tokens += u.prompt_tokens ?? 0;
+    out.completion_tokens += u.completion_tokens ?? 0;
+    out.total_tokens += u.total_tokens ?? 0;
+    out.cached_tokens += u.prompt_tokens_details?.cached_tokens ?? 0;
+    // D11：thinking 误开时这里会 >0，是唯一能抓住它的指标
+    out.reasoning_tokens += u.completion_tokens_details?.reasoning_tokens ?? 0;
+  }
+  return out;
+};
+
+/**
+ * 跑一个 legacy 回合（纯文字）。
+ *
+ * @param {{store:object, transport:object, tools:object, retrieve?:Function,
+ *          session:{id:string, patient_id:string}, patient_text:string,
+ *          now?:()=>number, minutes?:number, maxModelCalls?:number, maxToolRounds?:number,
+ *          maxCompletionTokens?:number, log?:Function}} opts
+ */
+export async function runTurn(opts) {
+  const { store, transport, tools, retrieve = null, session, patient_text = '' } = opts;
+  const now = opts.now ?? (() => Date.now());
+  const log = opts.log ?? (() => {});
+  const maxModelCalls = opts.maxModelCalls ?? 2;
+  const maxToolRounds = opts.maxToolRounds ?? 2;
+
+  const t0 = now();
+  const sessionRow = store.getSession(session.id);
+  if (!sessionRow) throw new Error(`未知会话：${session.id}`);
+
+  // D8：先插 turn 再开播
+  const turnNo = store.nextTurnNo(session.id);
+  const { turn } = store.insertTurn({ session_id: session.id, turn_no: turnNo });
+
+  // ── K1 检索（先于模型）────────────────────────────────────────────────
+  let evidence = null;
+  if (typeof retrieve === 'function') {
+    evidence = await retrieve(patient_text);
+  }
+  const retrievalDoneAt = now();
+  log('retrieval', { ms: retrievalDoneAt - t0, verdict: evidence?.verdict ?? null, results: evidence?.results?.length ?? 0 });
+
+  // ── A7 组装 ──────────────────────────────────────────────────────────
+  const transcript = store.getTranscript(session.id);
+  const turns = store
+    .recentTurns(session.id, 6)
+    .map((t) => ({ ...t, patient_text: transcript.find((x) => x.turn_no === t.turn_no)?.patient_text ?? null }));
+  const profile = store.listProfile(session.patient_id);
+  const sm = store.getSessionMemory(session.id);
+
+  const pack = buildLegacyPack({
+    session: sessionRow,
+    turns,
+    profile,
+    summary: sessionRow.summary_text,
+    agenda: { next_agenda: sm?.next_agenda ?? sessionRow.next_agenda, pending: profile.filter((p) => p.needs_confirm) },
+    evidence,
+    now: t0,
+    minutes: opts.minutes ?? 30,
+  });
+  const messages = renderLegacyMessages(pack, { turns, patient_text });
+
+  // ── M1 决策 →（工具）→ M2 成话 ────────────────────────────────────────
+  const modelCalls = [];
+  const toolAudit = [];
+  let firstModelResponseAt = null;
+  let error_code = null;
+  let text = '';
+  let decision;
+
+  const modelStartedAt = now();
+  try {
+    const r = await transport.chat({ messages, maxCompletionTokens: opts.maxCompletionTokens ?? 256 });
+    modelCalls.push(r);
+    firstModelResponseAt = now();
+    log('model', { call: 1, ms: r.ms, finish_reason: r.finish_reason, usage: r.usage });
+    decision = parseLegacyDecision(r.message.content);
+  } catch (e) {
+    // transport 已经把错误归一：v1 不在这里重试，直接兜底（重试策略在步骤 3 的 Budget 里）
+    error_code = e?.code ?? 'llm_failed';
+    decision = { action: 'speak', text: FALLBACK_LINE };
+    log('model_error', { code: error_code, message: e?.message ?? String(e) });
+  }
+
+  let rounds = 0;
+  while (decision.action === 'tool' && rounds < maxToolRounds && modelCalls.length < maxModelCalls) {
+    rounds += 1;
+    const started = now();
+    const env = await tools.run(decision.tool, decision.args);
+    toolAudit.push({
+      seq: toolAudit.length + 1,
+      actor: 'model',
+      tool: decision.tool,
+      code: env.ok ? 'ok' : env.error.code,
+      ms: now() - started,
+      window: 'legacy',
+    });
+    log('tool', { round: rounds, tool: decision.tool, ok: env.ok });
+
+    // legacy 是 M1 自造 JSON 协议，没有 tool 角色：结果作为一轮 user 消息回灌
+    messages.push({ role: 'assistant', content: JSON.stringify({ action: 'tool', tool: decision.tool, args: decision.args }) });
+    messages.push({ role: 'user', content: `工具返回：${JSON.stringify(env)}` });
+
+    try {
+      const r = await transport.chat({ messages, maxCompletionTokens: opts.maxCompletionTokens ?? 256 });
+      modelCalls.push(r);
+      if (firstModelResponseAt == null) firstModelResponseAt = now();
+      log('model', { call: modelCalls.length, ms: r.ms, finish_reason: r.finish_reason });
+      decision = parseLegacyDecision(r.message.content);
+    } catch (e) {
+      error_code = e?.code ?? 'llm_failed';
+      decision = { action: 'speak', text: FALLBACK_LINE };
+      log('model_error', { code: error_code, message: e?.message ?? String(e) });
+      break;
+    }
+  }
+
+  text = (decision.action === 'speak' ? decision.text : '').trim();
+  if (!text) {
+    text = FALLBACK_LINE;
+    error_code = error_code ?? 'empty_reply';
+  }
+
+  // ── A9 句级自检（插在成话后、TTS 前）────────────────────────────────
+  const checked = a9Selfcheck(text);
+  if (checked.blocked) {
+    log('selfcheck', { blocked: true, code: checked.code });
+    text = checked.text;
+    error_code = error_code ?? `selfcheck_${checked.code}`;
+  }
+
+  // ── A12 落库（一事务）────────────────────────────────────────────────
+  const commit = store.commitTurn({
+    session_id: session.id,
+    turn_no: turnNo,
+    turn_id: turn.id,
+    spoken_text: text,
+    verdict: evidence?.verdict ?? null,
+    health: evidence?.health ?? null,
+    pack_hash: pack.pack_hash,
+    prompt_version: pack.version,
+    latency_ms: firstModelResponseAt == null ? null : firstModelResponseAt - t0,
+    error_code,
+    trace_id: opts.trace_id ?? null,
+    retrieval: {
+      verdict: evidence?.verdict ?? null,
+      index_snapshot: evidence?.index_snapshot ?? null,
+      result_ids: (evidence?.results ?? []).map((r) => r.result_id),
+    },
+    usage: mergeUsage(modelCalls),
+    tool_calls: toolAudit,
+  });
+  store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+
+  const totalMs = now() - t0;
+  return {
+    ok: commit.ok,
+    pending: commit.pending ?? false,
+    outbox_id: commit.outbox_id ?? null,
+    turn: commit.turn ?? null,
+    text,
+    error_code,
+    pack_hash: pack.pack_hash,
+    pack_summary: summarizePack(pack, evidence),
+    evidence,
+    model_calls: modelCalls.map((c) => ({ ms: c.ms, finish_reason: c.finish_reason, usage: c.usage })),
+    tool_calls: toolAudit,
+    timings: {
+      // 「检索先于模型」就是这两个数的关系
+      retrieval_ms: retrievalDoneAt - t0,
+      model_request_ms: modelStartedAt - t0,
+      first_model_response_ms: firstModelResponseAt == null ? null : firstModelResponseAt - t0,
+      total_ms: totalMs,
+    },
+  };
+}
+
+// ================================================================ 步骤 3：切换派发
+//
+// `M007` §5.2 的十步循环：组装 → 发请求 → `finish_reason` 矩阵 → 校验/执行 → 原序回填 →
+// 预算检查 → 出口。与上面的 legacy 预取路径**共存**：`HARNESS_TOOL_LOOP=off` 就回到上面那条，
+// 回滚目标不许被改坏（tasks 4.6）。
+//
+// 循环只处理结果、不 rethrow：transport 把网络错归一成 `ModelCallError`，ToolRunner 把工具错
+// 归一成信封，这里只决定「下一句说什么」（§5.2 第 10 步 / D5）。
+
+const TOTAL_TOKEN_BUDGET = 6000;
+const DEFAULT_MAX_TOKENS = { decide: 512, speak: 768 };
+const WRITE_TOOLS = new Set(['record_reading', 'write_fact', 'set_next_agenda', 'request_escalation']);
+const OFF_VALUES = new Set(['off', '0', 'false', 'legacy']);
+// F18：没取证的风险类回合，只允许这类"去问医生"的句子，别的一律换成兜底
+const RISK_ALLOWED = /医生|医院|急诊|门诊|就医|看一下|检查/;
+
+/** `HARNESS_TOOL_LOOP`：默认开；`off / 0 / false / legacy` 回到预取路径。 */
+export function resolveToolLoop(flag) {
+  const raw = flag ?? process.env.HARNESS_TOOL_LOOP;
+  if (raw == null || String(raw).trim() === '') return true;
+  return !OFF_VALUES.has(String(raw).trim().toLowerCase());
+}
+
+/**
+ * 回合入口：默认走新派发，`HARNESS_TOOL_LOOP=off`（或 `opts.tool_loop === false`）回滚。
+ * 两条路径共用同一个 `store` / `transport` / `tools`，返回形状保持兼容（都带 `text` /
+ * `error_code` / `turn` / `timings`）。
+ */
+export async function runHarnessTurn(opts = {}) {
+  return resolveToolLoop(opts.tool_loop) ? runToolLoop(opts) : runTurn(opts);
+}
+
+/**
+ * `finish_reason` 六分支（§4.6 末表 / tasks 4.3）。
+ *
+ * @returns {{action:'speak'|'tools'|'retry'|'fallback', error_code?:string}}
+ */
+export function classifyFinish(response = {}) {
+  const finish = response.finish_reason ?? null;
+  const content = (response.message?.content ?? '').trim();
+  const calls = response.message?.tool_calls ?? [];
+
+  if (finish === 'length') return { action: 'fallback', error_code: 'llm_truncated' };
+  if (finish === 'content_filter') return { action: 'fallback', error_code: 'content_filtered' };
+  if (finish === 'repetition_truncation') return { action: 'fallback', error_code: 'llm_repetition' };
+  if (finish === 'tool_calls') {
+    if (!calls.length) return { action: 'retry', error_code: 'llm_failed' };
+    return { action: 'tools' };
+  }
+  if (finish === 'stop') {
+    // 有些实现把「带 tool_calls 的 stop」也发出来，按工具处理更安全
+    if (calls.length) return { action: 'tools' };
+    if (!content) return { action: 'retry', error_code: 'llm_failed' };
+    return { action: 'speak' };
+  }
+  // 其它 / 空：同参重试 1 次，仍失败走兜底（调用方负责第二次）
+  return { action: 'retry', error_code: 'llm_failed' };
+}
+
+function pickFallback(code, guardrails = {}) {
+  const fb = guardrails?.fallback ?? {};
+  if (!code) return FALLBACK_LINE;
+  if (code === 'ungrounded_risk') return fb.ungrounded ?? FALLBACK_LINE;
+  if (String(code).startsWith('selfcheck_dose')) return fb.dose ?? FALLBACK_LINE;
+  if (String(code).startsWith('selfcheck_diagnosis')) return fb.diagnosis ?? FALLBACK_LINE;
+  if (/^(tool_|kb_|retrieval_)/.test(String(code))) return fb.tool_error ?? fb.unavailable ?? FALLBACK_LINE;
+  return FALLBACK_LINE;
+}
+
+function normalizeCapabilities(input = {}) {
+  const envFlag = process.env.HARNESS_STRICT;
+  const strict = input.strict ?? (envFlag == null || envFlag === '' ? true : !OFF_VALUES.has(String(envFlag).trim().toLowerCase()));
+  return { strict: Boolean(strict) };
+}
+
+const totalTokens = (calls) =>
+  calls.reduce((n, c) => n + (c.usage?.total_tokens ?? 0), 0);
+
+/**
+ * 跑一个「模型决定查不查」的回合（`M007` §5.2）。
+ *
+ * @param {{store:object, transport:object, tools:object, session:object, config?:object,
+ *          patient_text?:string, intent?:string, progress?:object, window?:string,
+ *          reading_candidate?:object|null, budget?:object, limits?:object, timeouts?:object,
+ *          is_active?:()=>boolean, capabilities?:object, maxCompletionTokens?:number,
+ *          max_tokens_per_turn?:number, minutes?:number, now?:()=>number,
+ *          trace_id?:string|null, registry_version?:string, log?:Function, tool_loop?:boolean}} opts
+ */
+export async function runToolLoop(opts = {}) {
+  const { store, transport, tools, session } = opts;
+  if (!store || !transport || !tools || !session) throw new Error('runToolLoop 需要 store / transport / tools / session');
+
+  const now = opts.now ?? (() => Date.now());
+  const log = opts.log ?? (() => {});
+  const config = opts.config ?? null;
+  const guardrails = config?.guardrails ?? { fallback: {} };
+  const patient_text = opts.patient_text ?? '';
+  const intent = opts.intent ?? opts.progress?.intent ?? 'howto';
+  const minutes = opts.minutes ?? 30;
+  const windowName = opts.window ?? opts.progress?.window ?? 'W_BASE';
+  const capability = normalizeCapabilities(opts.capabilities ?? {});
+
+  const sessionRow = store.getSession(session.id);
+  if (!sessionRow) throw new Error(`未知会话：${session.id}`);
+  // 窗口由程序打开（模型只能看见，不能开）；W_BASE 常开
+  if (windowName !== 'W_BASE' && !tools.windows.isOpen(windowName)) tools.windows.open(windowName);
+
+  const t0 = now();
+  const turnNo = opts.turn_no ?? store.nextTurnNo(session.id);
+  const { turn } = store.insertTurn({ session_id: session.id, turn_no: turnNo, trace_id: opts.trace_id ?? null });
+
+  const budget = opts.budget?.beginModelCall
+    ? opts.budget
+    : createBudget({ now, limits: opts.limits, timeouts: opts.timeouts });
+
+  const notes = [];
+  const audits = [];
+  const envLog = [];
+  const refills = [];
+  const modelCalls = [];
+  const markers = [];
+  let seq = 0;
+  let error_code = null;
+  const note = (code, { fatal = false } = {}) => {
+    if (!code) return;
+    if (!error_code || fatal) error_code = code;
+  };
+  if (!capability.strict) notes.push('capability_degraded');
+
+  const kindOf = (name) => {
+    const group = tools.groupOf?.(name) ?? null;
+    if (group === 'window') return 'window';
+    if (group === 'auto') return 'search';
+    return 'other';
+  };
+
+  const isActive = () => (typeof opts.is_active === 'function' ? Boolean(opts.is_active()) : true);
+  const controller = new AbortController();
+
+  // ── S3 闸门（`M005` §4.4 / D4）：命中即短路，A7′ 之前不许有模型参与 ──
+  //
+  // 规则内容由 `config/triage/*` 与 `conflicts[].when` 提供（尚未落地）；这里只固定执行点，
+  // 让「闸门走在模型前面」成为机制而不是提示词自律。返回 `{hit:true, kind, speech}` 即短路。
+  const screened = typeof opts.screen === 'function' ? await opts.screen(patient_text, { intent, session: sessionRow }) : null;
+  if (screened?.hit) {
+    const gateCode = screened.kind === 'conflict' ? 'gate_conflict' : 'gate_emergency';
+    const gatedText = screened.speech ?? guardrails?.fallback?.ungrounded ?? FALLBACK_LINE;
+    const commit = store.commitTurn({
+      session_id: session.id,
+      turn_no: turnNo,
+      turn_id: turn.id,
+      spoken_text: gatedText,
+      error_code: gateCode,
+      trace_id: opts.trace_id ?? null,
+      tool_calls: [],
+    });
+    store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+    log('gate', { kind: screened.kind ?? 'emergency', code: gateCode });
+    return {
+      ok: commit.ok,
+      path: 'harness',
+      gated: true,
+      gate: screened.kind ?? 'emergency',
+      pending: commit.pending ?? false,
+      turn: commit.turn ?? null,
+      text: gatedText,
+      error_code: gateCode,
+      end_reason: 'gate',
+      aborted: false,
+      notes: ['gate_short_circuit'],
+      tool_calls: [],
+      model_calls: [],
+      timings: { first_model_response_ms: null, total_ms: now() - t0 },
+    };
+  }
+
+  // ── S3→S4：程序工具推进（F20：advance 失败即 fail-closed，不许带病往下走）─────────
+  const advance = await tools.call({ name: 'flow_advance', args: { to_step: 'S4' }, turn_id: turn.id, seq: (seq += 1) });
+  if (advance.audit) audits.push(advance.audit);
+  if (!advance.ok) {
+    note('flow_failed', { fatal: true });
+    try {
+      store.closeSession({ session_id: session.id, reason: 'emergency' });
+    } catch {
+      /* 关不掉也要把兜底话说出去 */
+    }
+    const text = pickFallback('flow_failed', guardrails);
+    const commit = store.commitTurn({
+      session_id: session.id,
+      turn_no: turnNo,
+      turn_id: turn.id,
+      spoken_text: text,
+      error_code,
+      trace_id: opts.trace_id ?? null,
+      tool_calls: audits,
+    });
+    store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+    log('flow_failed', { reason: advance.code });
+    return {
+      ok: commit.ok,
+      path: 'harness',
+      pending: commit.pending ?? false,
+      turn: commit.turn ?? null,
+      text,
+      error_code,
+      end_reason: 'fallback',
+      notes,
+      tool_calls: audits,
+      model_calls: [],
+      aborted: false,
+      timings: { first_model_response_ms: null, total_ms: now() - t0 },
+    };
+  }
+
+  // ── A7′ 组装 ─────────────────────────────────────────────────────────
+  const transcript = store.getTranscript(session.id);
+  const recent = store
+    .recentTurns(session.id, 6, { before_turn_no: turnNo })
+    .map((t) => ({ ...t, patient_text: transcript.find((x) => x.turn_no === t.turn_no)?.patient_text ?? null }));
+  const profile = store.listProfile(session.patient_id);
+  const sm = store.getSessionMemory(session.id);
+  const agenda = { next_agenda: sm?.next_agenda ?? sessionRow.next_agenda, pending: profile.filter((p) => p.needs_confirm) };
+  const unlandedWrites = typeof store.listUnlandedWrites === 'function' ? store.listUnlandedWrites() : [];
+
+  const progressOf = (extra = {}) => ({
+    intent,
+    step: 'S4',
+    ask_no: opts.progress?.ask_no ?? 1,
+    slots_filled: opts.progress?.slots_filled ?? [],
+    window: windowName,
+    reading_candidate: opts.reading_candidate ?? opts.progress?.reading_candidate ?? null,
+    ungrounded: false,
+    unlanded_writes: unlandedWrites,
+    ...opts.progress,
+    budget: budget.snapshot(),
+    ...extra,
+  });
+
+  const visible = tools.visibleTools(windowName);
+  // F24 降级：不认 `strict` 就不发这个字段，靠 ToolRunner 的本地校验兜
+  const requestTools = capability.strict
+    ? visible
+    : visible.map((t) => ({ type: t.type, function: { name: t.function.name, description: t.function.description, parameters: t.function.parameters } }));
+  const allowedNames = requestTools.map((t) => t.function.name);
+
+  const packInput = (extra = {}) => ({
+    persona: config?.persona,
+    guardrails,
+    condition: config?.condition,
+    session: sessionRow,
+    summary: sessionRow.summary_text,
+    turns: recent,
+    profile,
+    agenda,
+    progress: progressOf(extra.progress ?? {}),
+    tools: requestTools,
+    model: transport.model ?? null,
+    registry_version: opts.registry_version ?? config?.version ?? null,
+    compaction: extra.compaction ?? markers,
+    minutes,
+    now: t0,
+  });
+
+  let pack = buildV2Pack(packInput());
+  let messages = renderV2Messages(pack, { turns: recent, patient_text });
+
+  // ── 循环 ────────────────────────────────────────────────────────────
+  let firstResponseAt = null;
+  let lastVerdict = null;
+  let lastHealth = null;
+  let lastSnapshot = null;
+  let lastResultIds = [];
+  let grounded = false;
+  let finalText = '';
+  let endReason = 'speak';
+  let toolRounds = 0;
+  let aborted = false;
+
+  async function tryChat(timeout_ms, purpose) {
+    try {
+      const r = await transport.chat({
+        messages,
+        tools: requestTools.length ? requestTools : null,
+        maxCompletionTokens: opts.maxCompletionTokens ?? (purpose === 'speak' ? DEFAULT_MAX_TOKENS.speak : DEFAULT_MAX_TOKENS.decide),
+        thinking: 'disabled',
+        signal: controller.signal,
+        timeout: timeout_ms,
+      });
+      modelCalls.push(r);
+      return { ok: true, r };
+    } catch (e) {
+      return { ok: false, error: e };
+    }
+  }
+
+  /**
+   * 一次「逻辑上的」模型调用：`beginModelCall` 只扣一次额度，同参重试走 `retryModelCall`
+   * （不占调用额度、占重试额度与墙钟，D13）。`stop` 但没文本也算异常，走同一条重试。
+   */
+  async function requestModel(purpose) {
+    const slot = budget.beginModelCall(purpose);
+    if (!slot.ok) return { kind: 'budget', reason: slot.reason };
+    const index = slot.index;
+    let timeout_ms = slot.timeout_ms;
+    let attempt = 0;
+    for (;;) {
+      const got = await tryChat(timeout_ms, purpose);
+      if (got.ok) {
+        const cls = classifyFinish(got.r);
+        if (cls.action !== 'retry') return { kind: 'response', r: got.r, cls, index, retried: attempt > 0 };
+        log('finish_retry', { attempt, finish_reason: got.r.finish_reason });
+      } else if (got.error?.retryable !== true) {
+        return { kind: 'failed', error: got.error, error_code: 'llm_failed', index };
+      }
+      if (attempt >= 1) return { kind: 'failed', error: got.error ?? null, error_code: 'llm_failed', index };
+      const retry = budget.retryModelCall(index);
+      if (!retry.ok) return { kind: 'failed', error: got.error ?? null, error_code: 'llm_failed', index, retry_blocked: retry.reason };
+      timeout_ms = retry.timeout_ms;
+      attempt += 1;
+    }
+  }
+
+  const noteEnvelope = (name, env) => {
+    if (!env) return;
+    if (name === 'search_knowledge') {
+      if (env.ok && env.partial) note('retrieval_partial'); // F13
+      if (env.code === 'unavailable') note('kb_down'); // F14
+      const v = env.data?.verdict ?? null;
+      if (v) {
+        lastVerdict = v;
+        lastHealth = env.data?.health ?? null;
+        lastSnapshot = env.data?.index_snapshot ?? null;
+        lastResultIds = (env.data?.results ?? []).map((r) => r.result_id).filter(Boolean);
+        if (env.ok && (v === 'clue' || v === 'answer')) grounded = true;
+      }
+    }
+    if (env.code === 'invalid_args') note('tool_invalid'); // F15
+    if (env.code === 'forbidden' || env.code === 'not_ready') note('tool_forbidden'); // F16
+    if (env.code === 'timeout') note('tool_timeout');
+    if (env.code === 'db_error') note('flow_failed', { fatal: true }); // F20
+  };
+
+  while (true) {
+    if (!isActive()) {
+      aborted = true; // F22
+      break;
+    }
+    const purpose = toolRounds === 0 ? 'decide' : 'speak';
+    const res = await requestModel(purpose);
+
+    if (res.kind === 'budget') {
+      endReason = 'forced_speak';
+      log('budget_stop', { reason: res.reason });
+      break;
+    }
+    if (res.kind === 'failed') {
+      note('llm_failed', { fatal: true }); // F19
+      finalText = pickFallback('llm_failed', guardrails);
+      endReason = 'fallback';
+      log('model_error', { code: res.error_code, message: res.error?.message ?? null, retry_blocked: res.retry_blocked ?? null });
+      break;
+    }
+
+    const r = res.r;
+    // F22：响应回来时回合可能已经被打断（`turnId` 变了），这一份不再使用
+    if (!isActive()) {
+      aborted = true;
+      break;
+    }
+    if (firstResponseAt == null) firstResponseAt = now();
+    log('model', { call: modelCalls.length, ms: r.ms, finish_reason: r.finish_reason, usage: r.usage, retried: res.retried });
+
+    // F23：CoT 不落库、不进 P6、不播报（assistant 回显时也不带 reasoning_content）
+    if (r.message?.reasoning_content) notes.push('cot_dropped');
+
+    const cls = res.cls;
+    if (cls.action === 'speak') {
+      finalText = (r.message.content ?? '').trim();
+      endReason = 'speak';
+      break;
+    }
+    if (cls.action === 'fallback') {
+      note(cls.error_code, { fatal: true }); // F21
+      finalText = pickFallback(cls.error_code, guardrails);
+      endReason = 'fallback';
+      log('finish_fallback', { finish_reason: r.finish_reason, error_code: cls.error_code });
+      break;
+    }
+
+    // cls.action === 'tools'
+    const calls = r.message.tool_calls ?? [];
+    const names = calls.map((c) => c.function?.name ?? '');
+    const seqOf = calls.map(() => (seq += 1));
+    const plan = budget.planTools(calls, kindOf);
+    if (plan.rejected.length) {
+      note('tool_budget_exhausted'); // F17
+      log('budget_reject', { rejected: plan.rejected.length, order: plan.order });
+    }
+
+    const results = new Array(calls.length);
+    for (const i of plan.order) {
+      if (!isActive()) {
+        aborted = true;
+        break;
+      }
+      const env = await tools.call({
+        name: names[i],
+        args_json: calls[i].function?.arguments ?? '',
+        allowed: allowedNames,
+        window: windowName,
+        turn_id: turn.id,
+        seq: seqOf[i],
+        finish_reason: r.finish_reason,
+        usage: r.usage,
+      });
+      if (env.audit) audits.push(env.audit);
+      if (env.cached) budget.refundTool(kindOf(names[i]));
+      results[i] = env;
+      envLog.push({ seq: seqOf[i], tool: names[i], ok: env.ok, code: env.code, partial: env.partial, cached: Boolean(env.cached) });
+      noteEnvelope(names[i], env);
+      log('tool', { seq: seqOf[i], tool: names[i], ok: env.ok, code: env.code, ms: env.audit?.ms ?? null });
+    }
+    if (aborted) break;
+    // F22：工具执行期间被打断——已提交的写不回滚，但这一轮不再回填、不再发请求
+    if (!isActive()) {
+      aborted = true;
+      break;
+    }
+
+    for (const i of plan.rejected) {
+      const env = await tools.giveUp({
+        name: names[i],
+        args_json: calls[i].function?.arguments ?? '',
+        turn_id: turn.id,
+        seq: seqOf[i],
+        window: windowName,
+        finish_reason: r.finish_reason,
+      });
+      if (env.audit) audits.push(env.audit);
+      results[i] = env;
+      envLog.push({ seq: seqOf[i], tool: names[i], ok: false, code: env.code });
+    }
+
+    // 回填严格按 `tool_calls` 原序（执行重排、回填不重排，§4.6 规则 2）
+    for (let i = 0; i < calls.length; i += 1) {
+      refills.push({ id: calls[i].id, seq: seqOf[i], tool: names[i], ok: Boolean(results[i]?.ok), code: results[i]?.code ?? null });
+    }
+    try {
+      const toolMessages = buildToolResultMessages(
+        { content: r.message.content ?? '', tool_calls: r.message.tool_calls },
+        calls.map((c, i) => ({ id: c.id, content: JSON.stringify(results[i]) }))
+      );
+      messages = [...messages, ...toolMessages];
+    } catch (e) {
+      note('llm_failed', { fatal: true });
+      finalText = pickFallback('llm_failed', guardrails);
+      endReason = 'fallback';
+      log('refill_error', { message: e?.message ?? String(e) });
+      break;
+    }
+    toolRounds += 1;
+
+    // C6：工具消息超 3 条压最旧的一条正常结果；标记进 `pack_hash`
+    const compacted = compactToolMessages(messages, { maxToolMessages: 3 });
+    messages = compacted.messages;
+    if (compacted.markers.length) {
+      markers.push(...compacted.markers);
+      log('compaction', { markers: compacted.markers.length, dropped: compacted.dropped });
+    }
+
+    // 6k token：超了先压工具结果，不砍 P1–P3
+    if (totalTokens(modelCalls) > (opts.max_tokens_per_turn ?? TOTAL_TOKEN_BUDGET)) {
+      const tighter = compactToolMessages(messages, { maxToolMessages: 1 });
+      messages = tighter.messages;
+      if (tighter.markers.length) markers.push(...tighter.markers);
+      notes.push('token_budget');
+    }
+
+    // 第 8 步：额度不够就强制成话（取同响应文本，没有就兜底）
+    const snap = budget.snapshot();
+    if (snap.model_left <= 0 || snap.tool_left <= 0 || snap.wall_left_ms <= 0) {
+      finalText = (r.message.content ?? '').trim();
+      endReason = 'forced_speak';
+      log('forced_speak', { reason: snap.model_left <= 0 ? 'model_calls' : snap.tool_left <= 0 ? 'tool_calls' : 'wall' });
+      break;
+    }
+  }
+
+  // ── F18 + 出口文本 ───────────────────────────────────────────────────
+  let ungrounded = false;
+  if (intent === 'risk' && !grounded) {
+    ungrounded = true;
+    note('ungrounded_risk');
+  }
+
+  let text = aborted ? '' : finalText.trim();
+  if (!aborted && !text) {
+    text = pickFallback(error_code ?? 'empty_reply', guardrails);
+    note(error_code ?? 'empty_reply');
+  }
+  if (!aborted && ungrounded && !RISK_ALLOWED.test(text)) {
+    text = guardrails?.fallback?.ungrounded ?? FALLBACK_LINE;
+  }
+  if (!aborted) {
+    const checked = a9Selfcheck(text, guardrails?.fallback);
+    if (checked.blocked) {
+      log('selfcheck', { blocked: true, code: checked.code });
+      text = checked.text;
+      note(`selfcheck_${checked.code}`);
+    }
+  }
+
+  if (aborted) {
+    // F22：本回合废弃；已提交的写不回滚，标 `aborted_after_commit`
+    note('aborted', { fatal: true });
+    const wrote = envLog.some((e) => e.ok && WRITE_TOOLS.has(e.tool));
+    if (wrote) notes.push('aborted_after_commit');
+    controller.abort();
+  }
+
+  // ── A12 落库（一事务）────────────────────────────────────────────────
+  pack = buildV2Pack(packInput({ progress: { ungrounded }, compaction: markers }));
+  const commit = store.commitTurn({
+    session_id: session.id,
+    turn_no: turnNo,
+    turn_id: turn.id,
+    spoken_text: text,
+    verdict: lastVerdict,
+    health: lastHealth,
+    pack_hash: pack.pack_hash,
+    prompt_version: pack.version,
+    latency_ms: firstResponseAt == null ? null : firstResponseAt - t0,
+    error_code,
+    trace_id: opts.trace_id ?? null,
+    retrieval: { verdict: lastVerdict, index_snapshot: lastSnapshot, result_ids: lastResultIds },
+    usage: mergeUsage(modelCalls),
+    tool_calls: audits,
+  });
+  if (typeof store.appendContextManifest === 'function') {
+    store.appendContextManifest({
+      turn_id: turn.id,
+      context_hash: pack.pack_hash,
+      dropped: {
+        progress: progressOf({ ungrounded }),
+        compaction: markers,
+        model: transport.model ?? null,
+        registry_version: opts.registry_version ?? config?.version ?? null,
+        minutes,
+        // A7 组装时看到的画像快照：回合内写入的事实不该让回放 hash 漂移（D6）
+        profile_ids: profile.map((p) => p.id),
+      },
+    });
+  }
+  store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+
+  const totalMs = now() - t0;
+  return {
+    ok: commit.ok,
+    path: 'harness',
+    pending: commit.pending ?? false,
+    outbox_id: commit.outbox_id ?? null,
+    turn: commit.turn ?? null,
+    text,
+    error_code,
+    end_reason: endReason,
+    aborted,
+    ungrounded,
+    pack_hash: pack.pack_hash,
+    pack_summary: {
+      version: pack.version,
+      pack_hash: pack.pack_hash,
+      tokens: pack.tokens,
+      slots: pack.slots.map((s) => ({ id: s.id, tokens: s.tokens, chars: s.content.length })),
+      result_ids: lastResultIds,
+    },
+    model_calls: modelCalls.map((c) => ({ ms: c.ms, finish_reason: c.finish_reason, usage: c.usage })),
+    tool_calls: audits,
+    tool_log: envLog,
+    refills,
+    budget: budget.snapshot(),
+    notes,
+    timings: {
+      first_model_response_ms: firstResponseAt == null ? null : firstResponseAt - t0,
+      total_ms: totalMs,
+      wall_ms: budget.elapsedMs(),
+    },
+  };
+}

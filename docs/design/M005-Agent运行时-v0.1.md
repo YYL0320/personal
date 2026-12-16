@@ -6,8 +6,8 @@
 - 阅读顺序：40
 - 日期：2026-12-12
 - Supersedes：（无）
-- 上游依据：`docs/main/v0.3-数字人医生总方案.md` §架构 3（对话层）/ §4（数据层）/ §三类会话 / §开场白生成器 / §拒答闸门 / §技术方案 2（流水线）/ §5（状态机）/ §6（记忆与画像）/ §8（目录与模块边界）。本文 §3.1 的 22 项功能逐条可回溯到这些章节。
-- 下游：`retrieval/` 调用契约（需 `M003` 补一节，见 §3.3）、`openspec/changes/agent-runtime`（未开）
+- 上游依据：`docs/main/v0.4-数字人医生总方案.md` §架构 3（对话层）/ §4（数据层）/ §三类会话 / §开场白生成器 / §拒答闸门 / §技术方案 2（流水线）/ §5（状态机）/ §6（上下文与记忆）/ §8（目录与模块边界）。本文 §3.1 的 22 项功能逐条可回溯到这些章节。
+- 下游：`retrieval/` 调用契约（需 `M003` 补一节，见 §3.3）、`openspec/changes/patient-store`（患者库与 `runtime/store`）、`openspec/changes/agent-harness`（取代 §4.3–§4.8）
 
 ## 0. 这份文档管什么
 
@@ -84,7 +84,7 @@
                   （另一工作区）                    （供应商待定）
 ```
 
-一个进程、一个 SQLite 文件（与 KB 同文件不同表）、无队列、无 Redis、无微服务。
+一个进程、两个 SQLite 文件、无队列、无 Redis、无微服务：`data/kb.sqlite` 是知识侧（离线批处理产物，runtime 只读），`data/patient.sqlite` 是患者侧（`runtime/store` 是唯一写者）。两者分文件，不共用一个库（`ADR 0005`：快照、备份、权限与损坏面各自独立）。
 
 ## 3. 功能清单与职责边界
 
@@ -213,7 +213,9 @@ flowchart LR
 - 回合是**唯一的一致性单位**：一轮的 `turn` + `facts` + `profile` + `readings` 一起写（§5.2 S2）。
 - 开场白不是回合（没有患者输入），但落 `sessions.opener_text`，占 `turn_no=0`。
 
-### 4.3 正常路径
+> **2026-12-16 起 §4.3–§4.8 被 `M007-Agent-Harness-v0.2.md` 增量取代**（`M007` §2.2 取代清单）：正常路径、失败路径、逐步职责表、`PromptPack`、工具白名单与回放都以 `M007` 为准。各小节保留作历史与对照；**步骤 0–2 期间两篇并行生效**——步骤 0 就是本节的预取路径（回滚目标），步骤 3 切换派发后本节才退为历史（`M007` §2.4）。
+
+### 4.3 正常路径（被 `M007` §3.2 / §5.5 取代）
 
 ```mermaid
 flowchart TD
@@ -256,7 +258,7 @@ flowchart TD
 - **A7 在 M1 之前**，不是 M1 决定检索——检索先跑，证据作为上下文给模型。模型只能用 `retrieve_knowledge` **补一次**，不能推翻已给的证据。
 - **A9 读的是 K1 的 `verdict`**，不是自己再判"有没有依据"。
 
-### 4.4 失败路径
+### 4.4 失败路径（被 `M007` §5.4 的 F13–F24 取代，F1–F8 / F10–F12 继续有效）
 
 ```mermaid
 flowchart TD
@@ -290,7 +292,7 @@ flowchart TD
 3. **兜底句是配置，不是即兴。** 每类失败一句预置话术，写在 `config/guardrails/fallback.yaml`。
 4. **落库失败不阻塞说话。** 已经播出去的音频撤不回，库可以晚一点补。
 
-### 4.5 逐步职责表
+### 4.5 逐步职责表（被 `M007` §5.5 的 A7′ / A8′ 两行取代）
 
 | 步 | 程序做什么 | 模型做什么 | 失败怎么办 | 预算 |
 |---|---|---|---|---|
@@ -310,7 +312,7 @@ flowchart TD
 | A11 播放 | 背压采样、`turnId` 校验、状态迁移 | 不做 | 旧包到达 → 丢弃；缓冲 >2.5s → 暂停读流（不 abort） | 200ms 采样 |
 | A12 落库 | 一事务写 `turn` + `facts` + `profile` + `readings` | 不做 | 失败 → outbox + 告警，不打断 | <10ms |
 
-### 4.6 每回合给模型的信息（`PromptPack`）
+### 4.6 每回合给模型的信息（`PromptPack`，被 `M007` §6 的 v2 取代）
 
 这是留给 agent harness 的接口：**槽位固定、顺序固定、每回合可算出 hash**。改提示词等于改槽内容，不改调用点。
 
@@ -319,12 +321,12 @@ flowchart TD
 | P1 人设与口吻 | 女医生、语速偏慢、称呼"您"、禁寒暄 | `config/persona` | ≤150 | 不变 |
 | P2 病种口径 | 主病种 `display` / `cadence` / `thresholds` / `evidence.require_authority` | `conditions/*.yaml` | ≤200 | 会话期不变 |
 | P3 禁区 | "不许说"的清单（剂量自拟、诊断结论、超出 `evidence_grade` 的断言），**不含规则文本** | `config/guardrails` | ≤150 | 不变 |
-| P4 工具与格式 | 6 个工具 schema + `M1` 的 JSON 输出契约 | runtime | ≤400 | 不变 |
+| P4 工具与格式 | 6 个工具 schema + `M1` 的 JSON 输出契约 | runtime | ≤400 | 不变（**`M007` 起整个槽删除**：工具 schema 走请求的 `tools[]`，`M1` 自造 JSON 协议不再存在） |
 | P5 会话摘要 | 本单元已谈要点，≤120 字 | `sessions.summary_text` | ≤120 | 每 8 轮 / 每 5 分钟 |
 | P6 最近对话 | 最近 6 轮；患者侧原话，她侧**只取已播前缀** | `turns` | ≤600 | 每回合 |
 | P7 画像切片 | L0 全量 + L1/L2 与主病种相关 ≤8 条（含 `needs_confirm` 标记） | `profile_items` | ≤300 | 每回合 |
 | P8 未闭环 | `next_agenda`、待确认药名/读数 | `sessions` / `profile_items` | ≤120 | 每回合 |
-| P9 证据包 | ≤3 条：`result_id` / `title_path` / `tier` / `authority` / `quote` / `text`；+ `verdict` + `health` | KB 结果包 | ≤900 | 每回合（有检索时） |
+| P9 证据包 | ≤3 条：`result_id` / `title_path` / `tier` / `authority` / `quote` / `text`；+ `verdict` + `health` | KB 结果包 | ≤900 | 每回合（有检索时）（**`M007` 起整个槽删除**：证据改由 `search_knowledge` 的工具结果注入，不再预取） |
 | P10 时钟 | 已进行 / 剩余分钟、时段（早/午/晚） | runtime | ≤40 | 每回合 |
 
 合计约 3.0k token。**超预算的裁剪顺序固定**：P9 长文与邻接 → P6 最旧轮次 → P7 非相关 L2 → P5。裁剪结果写进 `pack_hash`，不悄悄裁。
@@ -337,7 +339,7 @@ flowchart TD
 
 落库：`turns.prompt_version` + `turns.pack_hash` + 槽位摘要（各槽 token 数 + 用到的 `result_id` 列表）。`DEBUG_PROMPT=1` 时整包落 `data/debug/turns/`，**不进库**（体积与隐私）。
 
-### 4.7 工具白名单（6 个）
+### 4.7 工具白名单（6 个，被 `M007` §4 的 8 工具三分法取代）
 
 | 工具 | 作用 | 写? | 失败 |
 |---|---|---|---|
@@ -350,7 +352,7 @@ flowchart TD
 
 **模型不能调闸门**，也不存在 `run_sql` / `http_get` / `write_profile_layer0` 这类工具。工具名不在白名单 → M1 的输出直接判非法，走 §4.4 的 `F7`。
 
-### 4.8 可回放
+### 4.8 可回放（`M007` §6.4 只增字段，其余不变）
 
 每回合留五样，够独立复现：`transcript`（原话 + 归一后）、`prompt_version` + `pack_hash` + 槽位摘要、工具调用序列与返回、`verdict` + `health` + `index_snapshot`、`latency_ms` 分段。
 
@@ -359,6 +361,8 @@ flowchart TD
 ## 5. 存储规则
 
 ### 5.1 表
+
+**文件归属**：本节列出的患者表全部落在独立文件 `data/patient.sqlite`，**不与 KB 同文件不同表**（`ADR 0005`）。知识库 `data/kb.sqlite` 对 runtime 只读，患者库对 `kb/` 不可见；两者不跨库 JOIN、不跨库事务。
 
 **沿用 `v0.3` §4 的六张**：`patient` / `conditions` / `profile_items` / `facts` / `sessions` / `turns`。
 
@@ -383,7 +387,7 @@ outbox(id, session_id, turn_no, kind, payload_json,
 
 | # | 规则 |
 |---|---|
-| S1 | **单文件单写者。** 患者表只由 `runtime/store` 写；KB 表只由 `kb/` 写；`retrieval/` 只读。跨表不跨事务。 |
+| S1 | **各文件单写者。** `data/patient.sqlite` 的患者表只由 `runtime/store` 写；`data/kb.sqlite` 的 KB 表只由 `kb/` 写；`retrieval/` 只读。跨表不跨事务，**不跨库**。 |
 | S2 | **回合是一致性单位。** 一轮的 `turn` + `facts` + `profile_items` + `readings` 同一事务提交。 |
 | S3 | **先插 `turn` 再开播。** 首句送 TTS 前插 `turn` 行（`spoken_text` 先空），回合结束再 update。崩了也能看见"有回合、无结果"。 |
 | S4 | **`spoken_text` 只记患者听到的。** 已播前缀，未播的不落；被自检拦下的句子只记 `error_code` + 句数。 |
@@ -394,7 +398,7 @@ outbox(id, session_id, turn_no, kind, payload_json,
 | S9 | **检索只落 id 与判决。** 不落向量、不落原始分数、不落整节文本；缺口日志归 KB 侧。 |
 | S10 | **隐私档随会话。** `query_privacy` 落 `sessions`，检索日志只存改写后的 `terms`，不存患者原话。 |
 | S11 | **迁移只前进。** `schema_version` 表 + 单步脚本；每次迁移前先拷一份文件（WAL checkpoint）。 |
-| S12 | **备份就是拷文件。** 单库单文件，`VACUUM INTO` 出快照；不做热备、不做主从。 |
+| S12 | **备份就是拷文件。** 两个库各自单文件，`VACUUM INTO` 出快照；不做热备、不做主从。 |
 
 **恢复语义**（说清楚比做复杂更重要）：
 
@@ -410,7 +414,7 @@ outbox(id, session_id, turn_no, kind, payload_json,
 
 | 面 | 影响 | 动作 |
 |---|---|---|
-| 新增代码 | `runtime/` 五个文件：`session` / `turn` / `prompt` / `tools` / `store` | 本文批准后开 `openspec/changes/agent-runtime` |
+| 新增代码 | 患者库与存储层 `runtime/db.mjs` / `runtime/store.mjs`（`patient-store`）；harness `runtime/transport.mjs` / `tools.mjs` / `loop.mjs` / `prompt.mjs`（`agent-harness`） | 开 `openspec/changes/patient-store` 与 `openspec/changes/agent-harness`（已开） |
 | `app/server.mjs` | 从"代理 + 静态"变成"薄网关 + 挂载 runtime"；三个 MiMo 代理保留给探测用 | 改挂载，不改探测脚本 |
 | `web/` | 新增 `resume(sessionId)`、`turnId` 校验、字幕、状态事件处理 | 与 `protocol.ts` 一起改 |
 | KB（另一工作区） | 只加一个只读入口与结果包；**不加任何写接口** | 按 §3.3 交付；`M003` 补一节调用契约 |
@@ -445,7 +449,7 @@ outbox(id, session_id, turn_no, kind, payload_json,
 ## 9. 下一步
 
 1. 本文件过评审 → `APPROVED`；同时把 §3.4 三条修订请求回写 `v0.4`，`M003` 补 §9.1 调用契约。
-2. 开 `openspec/changes/agent-runtime`，范围只到"纯文字跑通一个回合"：假 ASR（键盘输入）→ 闸门 → 模型 → 假 TTS（打印）→ 落库 → 回放。
+2. 开 `openspec/changes/patient-store` 与 `openspec/changes/agent-harness`（已开），范围只到"纯文字跑通一个回合"：假 ASR（键盘输入）→ 闸门 → 模型 → 假 TTS（打印）→ 落库 → 回放。
 3. 纯文字跑通后再接真 ASR/TTS：先验 `turnId` 失效与背压，再验 30 分钟边界。
 
 ---

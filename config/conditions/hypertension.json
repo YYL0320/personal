@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "version": "condition-hypertension-1",
+    "description": "P2 病种口径。加病种＝加一个同结构的 json，runtime 不认病种字面量。"
+  },
+  "code": "hypertension",
+  "display": "高血压",
+  "is_primary": true,
+  "cadence": "首访后每周一次，连续四周后转每月",
+  "thresholds": {
+    "systolic_high": 140,
+    "diastolic_high": 90,
+    "systolic_alert": 180,
+    "diastolic_alert": 110
+  },
+  "require_authority": "guideline",
+  "ask_sequence": ["读数", "用药", "症状", "生活"]
+}

@@ -24,6 +24,8 @@
 | [0001](0001-no-fts5-index-in-ingestion.md) | 知识摄入不建全文索引，词面检索整块留给 `M003` | accepted | 2026-12-12 |
 | [0002](0002-cloud-embedding-with-probe.md) | embedding 走云端，版本漂移用探针兜 | accepted | 2026-12-12 |
 | [0003](0003-batch-vs-single-retrieval-return.md) | 检索入口分两批返回，首屏不等语义路 | accepted | 2026-12-13 |
+| [0004](0004-zero-dep-transport.md) | transport 零依赖自写，不引官方 openai SDK | accepted | 2026-12-16 |
+| [0005](0005-patient-db-separate-file.md) | 患者库与知识库分文件（`data/patient.sqlite`） | accepted | 2026-12-16 |
 
 ## 模板
 
