@@ -1,0 +1,80 @@
+{
+  "meta": {
+    "note": "每模型标定表。位移为 GLB morph target 100% 权重最大顶点位移（mm），由 avatar/scripts/lipsync-calibrate.mjs 量出；均衡系数与微笑牵制系数仍是初始值（待 L0-B 元音测试主观标定）。vrmVersions 是两套预设名映射（按文件版本）；运行时写入器按模型实际可写预设探测并回退——three-vrm 3.x 把 VRM 0.x 预设名归一成 VRM 1.0 预设名（aa/ih/ou/ee/oh + relaxed/happy）。换模型重跑标定，不改代码。",
+    "calibrated": false
+  },
+  "vrmVersions": {
+    "0": {
+      "vowels": { "A": "a", "I": "i", "U": "u", "E": "e", "O": "o" },
+      "smile": ["fun", "joy"]
+    },
+    "1": {
+      "vowels": { "A": "aa", "I": "ih", "U": "ou", "E": "ee", "O": "oh" },
+      "smile": ["relaxed", "happy"]
+    }
+  },
+  "defaults": {
+    "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+    "smileSuppress": 0.8,
+    "smileBaseline": 0.1,
+    "calibrated": false
+  },
+  "models": {
+    "tsukuyomi": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 12.75, "I": 8.84, "U": 12.55, "E": 13.09, "O": 16.87, "fun": 13.29, "joy": 26.27 }
+    },
+    "a": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 7.59, "I": 4.99, "U": 9.47, "E": 5.54, "O": 15.09, "fun": 7.84, "joy": 13.96 }
+    },
+    "vivi": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 13.52, "I": 8.97, "U": 11.37, "E": 13.88, "O": 20.48, "fun": 14.06, "joy": 23.8 }
+    },
+    "shino": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 12.81, "I": 9.94, "U": 12.61, "E": 15.38, "O": 22.52, "fun": 15.58, "joy": 26.39 }
+    },
+    "victoria": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 15.1, "I": 10.01, "U": 12.7, "E": 15.49, "O": 22.86, "fun": 15.69, "joy": 26.57 }
+    },
+    "darkness": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 12.75, "I": 9.89, "U": 12.55, "E": 15.31, "O": 22.42, "fun": 15.51, "joy": 26.27 }
+    },
+    "b": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 10.26, "I": 6.04, "U": 12.53, "E": 19.89, "O": 20.16, "fun": 8.05, "joy": 14.82 }
+    },
+    "base": {
+      "balance": { "A": 1.22, "I": 1.25, "U": 0.94, "E": 1.05, "O": 0.84 },
+      "smileSuppress": 0.8,
+      "smileBaseline": 0.1,
+      "calibrated": false,
+      "displacementMm": { "A": 12.75, "I": 9.89, "U": 12.55, "E": 15.31, "O": 22.42, "fun": 15.51, "joy": 26.27 }
+    }
+  }
+}

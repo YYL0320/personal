@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>口型调试台 · 数字人医生</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.js"
+  }
+}
+</script>
+<style>
+  :root { --bg:#f6f4f0; --card:#fff; --ink:#211d19; --ink2:#6b635b; --ink3:#9a938b; --line:#e5e0d8; --accent:#2f6f63; --soft:#e8f1ee; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink); font-family: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    display: grid; grid-template-columns: minmax(320px, 1fr) 380px; grid-template-rows: auto 1fr; height: 100vh; overflow: hidden;
+  }
+  @media (max-width: 900px) {
+    body { grid-template-columns: 1fr; grid-template-rows: auto 46vh 1fr; overflow: auto; height: auto; }
+  }
+  header { grid-column: 1 / -1; padding: 16px 22px 12px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.7); display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: -.01em; }
+  .sub { font-size: 12px; color: var(--ink2); }
+  .sub a { color: var(--accent); }
+  #stageWrap { position: relative; overflow: hidden; background: radial-gradient(120% 80% at 50% 0%, #fff 0%, #f1eee8 60%, #e9e4dc 100%); }
+  #stageWrap canvas { display: block; width: 100%; height: 100%; }
+  .bubble { position: absolute; left: 16px; top: 14px; font-size: 12px; color: var(--ink2); background: rgba(255,255,255,.85); border: 1px solid rgba(0,0,0,.06); padding: 7px 10px; border-radius: 10px; line-height: 1.5; backdrop-filter: blur(6px); }
+  .panel { overflow-y: auto; padding: 16px 18px 28px; border-left: 1px solid var(--line); background: var(--card); }
+  @media (max-width: 900px) { .panel { border-left: 0; border-top: 1px solid var(--line); } }
+  .group { margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px dashed var(--line); }
+  .group:last-child { border-bottom: 0; }
+  .group h2 { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink3); margin: 0 0 10px; font-weight: 600; }
+  label { font-size: 12px; color: var(--ink2); display: block; margin-bottom: 6px; }
+  select, input[type=text] { width: 100%; font: inherit; font-size: 13px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { font: inherit; font-size: 13px; font-weight: 550; cursor: pointer; border-radius: 8px; padding: 8px 12px; border: 1px solid var(--line); background: #fff; color: var(--ink); transition: .15s; }
+  button:hover { border-color: #cfc7bb; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: #275f55; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .slider { display: grid; grid-template-columns: 88px 1fr 56px; align-items: center; gap: 8px; font-size: 12px; color: var(--ink2); margin-bottom: 8px; }
+  .slider input[type=range] { width: 100%; }
+  .slider b { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 600; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink2); margin-top: 4px; }
+  .kv { display: grid; grid-template-columns: 92px 1fr; gap: 4px 10px; font-size: 12px; line-height: 1.6; }
+  .kv span:nth-child(odd) { color: var(--ink3); }
+  .kv b { font-weight: 600; font-variant-numeric: tabular-nums; word-break: break-all; }
+  .bars { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 8px; }
+  .bar { background: #f3efe9; border-radius: 6px; padding: 6px 4px 5px; text-align: center; }
+  .bar i { display: block; height: 44px; background: linear-gradient(to top, var(--accent) 0%, #6aa89c 100%); border-radius: 4px; margin: 0 6px 5px; transform-origin: bottom; transform: scaleY(0); transition: transform .06s linear; }
+  .bar em { font-style: normal; font-size: 10px; color: var(--ink3); display: block; }
+  .bar b { display: block; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .note { font-size: 11.5px; color: var(--ink3); line-height: 1.6; margin-top: 8px; }
+  .err { color: #a24a2a; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 99px; background: var(--soft); color: #235b50; margin-right: 4px; }
+  .badge.warn { background: #fbf1e3; color: #8a5a1f; }
+  .badge.bad { background: #fbe9e4; color: #a24a2a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>口型调试台</h1>
+  <div class="sub">M006 四档时间源 / 幅度 0.5×–1.5× / 偏移 ±120ms / 强制频谱 / 元音测试。患者页面不出现这些控件。返回 <a href="/index.html">POC</a> · <a href="/patient.html">患者端</a></div>
+</header>
+
+<div id="stageWrap">
+  <canvas id="c"></canvas>
+  <div class="bubble" id="bubble">正在加载形象…</div>
+</div>
+
+<div class="panel">
+  <div class="group">
+    <h2>形象 / 标定</h2>
+    <label for="model">模型（校准表按模型切换）</label>
+    <select id="model"></select>
+    <div class="kv" style="margin-top:10px">
+      <span>口型通道</span><b id="chInfo">—</b>
+      <span>标定</span><b id="calInfo">—</b>
+    </div>
+  </div>
+
+  <div class="group">
+    <h2>文本驱动的口型（模拟时间轴 · 第 4 级）</h2>
+    <input type="text" id="text" value="您好，这几天血压量了吗？" placeholder="输入要念的文字" />
+    <div class="row" style="margin-top:8px">
+      <button class="primary" id="btnSim">模拟朗读</button>
+      <button id="btnVowel">元音测试</button>
+    </div>
+    <div class="note">「元音测试」走 config.json 的 vowelTest：「啊，一，乌，诶，哦，八，木。」，按 180ms 音节节拍出形。</div>
+  </div>
+
+  <div class="group">
+    <h2>音频驱动的口型（真实链路）</h2>
+    <div class="row">
+      <button id="btnTts">真实 TTS（/api/tts）</button>
+      <button id="btnSpec">频谱兜底（合成音频）</button>
+      <button id="btnStop">打断</button>
+    </div>
+    <div class="note">真实 TTS 需通过 <code>app/server.mjs</code> 打开本页（/api/tts 可用）；走自对齐第 1 级。频谱兜底用声学特征（总能量 + 高频差分 + 三频段）合成音频，强制走第 3 级，静音排程不吵耳朵。</div>
+  </div>
+
+  <div class="group">
+    <h2>调试旋钮</h2>
+    <div class="slider"><span>幅度</span><input type="range" id="amp" min="0.5" max="1.5" step="0.05" value="1" /><b id="ampVal">1.00×</b></div>
+    <div class="slider"><span>偏移 ms</span><input type="range" id="off" min="-120" max="120" step="5" value="0" /><b id="offVal">0 ms</b></div>
+    <label class="check"><input type="checkbox" id="forceSpec" /> 强制频谱（忽略文本时间轴，第 3 级）</label>
+    <div class="row" style="margin-top:8px">
+      <button id="btnReset">复位旋钮</button>
+    </div>
+  </div>
+
+  <div class="group">
+    <h2>当前输出</h2>
+    <div class="kv">
+      <span>时间源</span><b id="stSource">—</b>
+      <span>状态 / 级别</span><b id="stState">—</b>
+      <span>turnId</span><b id="stTurn">—</b>
+      <span>句子</span><b id="stSent">—</b>
+      <span>计数</span><b id="stCount">—</b>
+      <span>能量 / 微笑</span><b id="stMix">—</b>
+    </div>
+    <div class="bars" id="bars"></div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { createLipSyncPlayer } from '/lipsync/player.mjs';
+
+const MODEL_LIST = [
+  { id: 'a', name: '02 · AvatarSample A', file: '/models/AvatarSample_A.vrm' },
+  { id: 'tsukuyomi', name: '01 · つくよみちゃん', file: '/models/Tsukuyomi.vrm' },
+  { id: 'vivi', name: '03 · Vivi', file: '/models/Vivi.vrm' },
+  { id: 'shino', name: '04 · 千駄ヶ谷 篠', file: '/models/Shino.vrm' },
+  { id: 'victoria', name: '05 · Victoria', file: '/models/Victoria.vrm' },
+  { id: 'darkness', name: '06 · Darkness Shibu', file: '/models/DarknessShibu.vrm' },
+  { id: 'b', name: '07 · AvatarSample B', file: '/models/AvatarSample_B.vrm' },
+  { id: 'base', name: '08 · VRoid Base', file: '/models/BaseFemale.vrm' },
+];
+
+const $ = (s) => document.querySelector(s);
+const ui = {
+  model: $('#model'), bubble: $('#bubble'), chInfo: $('#chInfo'), calInfo: $('#calInfo'),
+  text: $('#text'), btnSim: $('#btnSim'), btnVowel: $('#btnVowel'), btnTts: $('#btnTts'),
+  btnSpec: $('#btnSpec'), btnStop: $('#btnStop'), amp: $('#amp'), ampVal: $('#ampVal'),
+  off: $('#off'), offVal: $('#offVal'), forceSpec: $('#forceSpec'), btnReset: $('#btnReset'),
+  stSource: $('#stSource'), stState: $('#stState'), stTurn: $('#stTurn'), stSent: $('#stSent'),
+  stCount: $('#stCount'), stMix: $('#stMix'), bars: $('#bars'),
+};
+
+for (const m of MODEL_LIST) {
+  const o = document.createElement('option');
+  o.value = m.id; o.textContent = m.name;
+  ui.model.appendChild(o);
+}
+const bars = {};
+for (const v of ['A', 'I', 'U', 'E', 'O']) {
+  const d = document.createElement('div');
+  d.className = 'bar';
+  d.innerHTML = `<i></i><em>${v}</em><b>0.00</b>`;
+  ui.bars.appendChild(d);
+  bars[v] = { bar: d.querySelector('i'), val: d.querySelector('b') };
+}
+
+// ---------- 场景 ----------
+const canvas = $('#c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setClearAlpha(0);
+
+const scene = new THREE.Scene();
+const rig = new THREE.Group(); // 拖动 / 微摆只转外层，不动 rotateVRM0 写在 vrm.scene 上的朝向
+scene.add(rig);
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
+scene.add(camera);
+scene.add(new THREE.HemisphereLight(0xffffff, 0xb9b2a8, 1.5));
+const key = new THREE.DirectionalLight(0xfff2e2, 2.2); key.position.set(1.4, 2.4, 2.6); scene.add(key);
+const fill = new THREE.DirectionalLight(0xd8ecff, 1.0); fill.position.set(-2.2, 1.4, 1.6); scene.add(fill);
+const rim = new THREE.DirectionalLight(0xffffff, 1.1); rim.position.set(0, 2, -2.5); scene.add(rim);
+
+const loader = new GLTFLoader();
+loader.register((parser) => new VRMLoaderPlugin(parser));
+
+let vrm = null;
+let gltf = null;
+let modelId = 'a';
+let player = null;
+let mode = 'idle';
+let simEnd = 0;
+let drag = 0, dragging = false, lastX = 0;
+let modelToken = 0;
+
+function resize() {
+  const w = canvas.clientWidth || 640, h = canvas.clientHeight || 480;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas);
+resize();
+
+canvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', (e) => { if (!dragging) return; drag = Math.max(-0.8, Math.min(0.8, drag + (e.clientX - lastX) * 0.008)); lastX = e.clientX; });
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('pointercancel', () => { dragging = false; });
+
+async function loadAvatar(id) {
+  const item = MODEL_LIST.find((m) => m.id === id) || MODEL_LIST[0];
+  const token = ++modelToken;
+  modelId = item.id;
+  ui.bubble.textContent = `正在加载 ${item.name}…`;
+  try {
+    const g = await loader.loadAsync(item.file);
+    if (token !== modelToken) return;
+    const next = g.userData.vrm;
+    if (!next) throw new Error('不是 VRM 文件');
+    VRMUtils.removeUnnecessaryVertices(g.scene);
+    VRMUtils.combineSkeletons(g.scene);
+    VRMUtils.rotateVRM0(next);
+    g.scene.traverse((o) => { o.frustumCulled = false; });
+
+    if (vrm) { rig.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
+    rig.add(next.scene);
+    vrm = next;
+    gltf = g;
+
+    next.scene.updateMatrixWorld(true);
+    const head = new THREE.Vector3(0, 1.4, 0);
+    next.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(head);
+    camera.position.set(0, head.y + 0.02, 1.42);
+    camera.lookAt(0, head.y - 0.14, 0);
+    next.lookAt.target = camera;
+
+    const hum = next.humanoid;
+    if (hum) {
+      const set = (n, ax, v) => { const b = hum.getNormalizedBoneNode(n); if (b) b.rotation[ax] = v; };
+      set('leftUpperArm', 'z', 1.18); set('rightUpperArm', 'z', -1.18);
+      set('leftLowerArm', 'y', 0.18); set('rightLowerArm', 'y', -0.18);
+    }
+    next.update(0);
+    ui.bubble.textContent = `${item.name} 就绪`;
+    if (player) attachMouth();
+  } catch (e) {
+    ui.bubble.textContent = '加载失败：' + (e?.message || e);
+  }
+}
+
+// ---------- 口型播放器（首次按钮手势时建 AudioContext） ----------
+function ensurePlayer() {
+  if (player) return player;
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  player = createLipSyncPlayer({ audioContext: ac, modelId });
+  attachMouth();
+  return player;
+}
+
+function attachMouth() {
+  if (!player || !vrm) return;
+  player.setModel(modelId);
+  const info = player.attach({ expressionManager: vrm.expressionManager, vrm, gltf });
+  const cal = player.engine.calibration;
+  ui.chInfo.innerHTML = info.valid
+    ? `<span class="badge">${info.vrmVersion === '1' ? 'VRM 1.0' : 'VRM 0.x'}</span>5 元音齐`
+    : `<span class="badge bad">缺通道</span>${info.missing.join(' / ')}`;
+  ui.calInfo.textContent = `${cal.modelId || 'defaults'} · ${cal.calibrated ? '已标定' : '初始值（待 L0-B 回填）'}`;
+  if (!info.valid) ui.bubble.textContent = `通道不全：缺 ${info.missing.join('、')}`;
+}
+
+function setMode(m) {
+  mode = m;
+  if (player) player.setState(m);
+}
+
+function stopAll() {
+  if (player) player.interrupt();
+  setMode('idle');
+}
+
+// ---------- 按钮 ----------
+ui.btnSim.addEventListener('click', () => {
+  const p = ensurePlayer();
+  const text = ui.text.value.trim();
+  if (!text) return;
+  const s = p.simulate(text);
+  simEnd = s.simEnd;
+  setMode('speaking');
+  ui.bubble.textContent = `模拟口型（第 4 级）：${text}`;
+});
+
+ui.btnVowel.addEventListener('click', () => {
+  const p = ensurePlayer();
+  const s = p.playVowelTest();
+  simEnd = s.simEnd;
+  setMode('speaking');
+  ui.bubble.textContent = '元音测试：啊 · 一 · 乌 · 诶 · 哦 · 八 · 木';
+});
+
+ui.btnStop.addEventListener('click', () => {
+  stopAll();
+  ui.bubble.textContent = '已打断（turnId 递增，迟到分片作废）';
+});
+
+// 合成一段「像说话」的音频：几段浊音 / 擦音交替（供频谱兜底调试用）
+function synthSpeechPcm() {
+  const sr = 24000;
+  const seq = [
+    { ms: 160, v: 0 }, { ms: 190, v: 1, f: [520, 1100, 2400] },
+    { ms: 70, v: 0 }, { ms: 150, v: 2 }, { ms: 60, v: 0 },
+    { ms: 200, v: 1, f: [350, 800, 2100] }, { ms: 55, v: 0 },
+    { ms: 170, v: 1, f: [700, 1300, 2900] }, { ms: 260, v: 0 },
+  ];
+  const total = Math.round((seq.reduce((n, s) => n + s.ms, 0) * sr) / 1000);
+  const out = new Int16Array(total);
+  let k = 0;
+  for (const seg of seq) {
+    const n = Math.round((seg.ms * sr) / 1000);
+    for (let i = 0; i < n; i++, k++) {
+      let v = 0;
+      if (seg.v === 1) {
+        for (const f of seg.f) v += Math.sin((2 * Math.PI * f * k) / sr) / seg.f.length;
+        v *= 0.32 * Math.sin((Math.PI * i) / n);
+      } else if (seg.v === 2) {
+        v = (Math.random() * 2 - 1) * 0.12 * Math.sin((Math.PI * i) / n);
+      }
+      out[k] = Math.max(-1, Math.min(1, v)) * 32767;
+    }
+  }
+  return out;
+}
+
+ui.btnSpec.addEventListener('click', () => {
+  const p = ensurePlayer();
+  if (!p.beginTurn) return;
+  p.beginTurn();
+  const sent = p.beginSentence('', { readForm: null });
+  if (!sent) return;
+  const pcm = synthSpeechPcm();
+  const chunk = 2400;
+  let seq = 0;
+  for (let i = 0; i < pcm.length; i += chunk) {
+    p.pushChunk(sent.sentenceId, seq++, pcm.subarray(i, i + chunk), { silent: true });
+  }
+  p.endAudio(sent.sentenceId);
+  setMode('speaking');
+  ui.bubble.textContent = '频谱兜底（第 3 级）：合成音频 · 静音排程';
+});
+
+// 真实 TTS（SSE PCM 流），与 app.js 同一条链路
+async function* sseLines(res) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s.startsWith('data:')) continue;
+      const payload = s.slice(5).trim();
+      if (payload === '[DONE]') return;
+      try { yield JSON.parse(payload); } catch {}
+    }
+  }
+}
+
+ui.btnTts.addEventListener('click', async () => {
+  const p = ensurePlayer();
+  const text = ui.text.value.trim();
+  if (!text) return;
+  p.interrupt();
+  const sent = p.beginSentence(text);
+  if (!sent) {
+    ui.bubble.textContent = '这一句没进引擎（文本归一化失败）';
+    return;
+  }
+  ui.bubble.textContent = `真实 TTS（第 1 级）：${sent.readForm}`;
+  try {
+    const res = await fetch('/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: sent.readForm }),
+    });
+    if (!res.ok) throw new Error((await res.text()).slice(0, 160));
+    let seq = 0;
+    for await (const j of sseLines(res)) {
+      const b64 = j?.choices?.[0]?.delta?.audio?.data ?? j?.choices?.[0]?.message?.audio?.data;
+      if (!b64) continue;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const pcm = new Int16Array(bytes.length / 2);
+      for (let i = 0; i < pcm.length; i++) pcm[i] = (bytes[i * 2] | (bytes[i * 2 + 1] << 8)) << 16 >> 16;
+      if (!pcm.length) continue;
+      const r = p.pushChunk(sent.sentenceId, seq++, pcm);
+      if (r.stale) return;
+      if (r.scheduled) setMode('speaking');
+    }
+    p.endAudio(sent.sentenceId);
+  } catch (e) {
+    ui.bubble.textContent = 'TTS 失败：' + (e?.message || e);
+    setMode('idle');
+  }
+});
+
+// ---------- 调试旋钮 ----------
+ui.amp.addEventListener('input', () => {
+  const v = Number(ui.amp.value);
+  ui.ampVal.textContent = `${v.toFixed(2)}×`;
+  if (player) player.setAmplitudeScale(v);
+});
+ui.off.addEventListener('input', () => {
+  const v = Number(ui.off.value);
+  ui.offVal.textContent = `${v > 0 ? '+' : ''}${v} ms`;
+  if (player) player.setDebugOffset(v);
+});
+ui.forceSpec.addEventListener('change', () => {
+  if (player) player.setForceSpectrum(ui.forceSpec.checked);
+});
+ui.btnReset.addEventListener('click', () => {
+  ui.amp.value = '1'; ui.off.value = '0'; ui.forceSpec.checked = false;
+  ui.amp.dispatchEvent(new Event('input'));
+  ui.off.dispatchEvent(new Event('input'));
+  ui.forceSpec.dispatchEvent(new Event('change'));
+});
+
+ui.model.addEventListener('change', () => {
+  stopAll();
+  if (player) player.setModel(ui.model.value);
+  loadAvatar(ui.model.value);
+});
+
+// ---------- 主循环 ----------
+let last = performance.now();
+let lastHud = 0;
+
+function tick() {
+  const now = performance.now();
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  // 自动收尾：模拟口型按 simEnd，音频按排程结束
+  if (player && mode === 'speaking') {
+    const snap = player.engine.diagnostics().sentence;
+    const simulated = snap?.level === 4;
+    if (simulated ? player.now() >= simEnd : !player.isPlaying()) setMode('idle');
+  }
+
+  if (vrm) {
+    const t = now / 1000;
+    const hum = vrm.humanoid;
+    const neck = hum?.getNormalizedBoneNode('neck');
+    const spine = hum?.getNormalizedBoneNode('spine');
+    if (spine) spine.rotation.x = Math.sin(t * 1.05) * 0.012;
+    if (neck) neck.rotation.y = Math.sin(t * 0.45) * 0.035;
+    rig.rotation.y = drag + Math.sin(t * 0.5) * 0.03;
+    const em = vrm.expressionManager;
+    if (em) {
+      let blinkV = 0;
+      const phase = (t % 3.7);
+      if (phase < 0.12) blinkV = Math.max(0.0001, Math.sin((phase / 0.12) * Math.PI));
+      if (em.getExpression('blink')) em.setValue('blink', blinkV);
+    }
+    if (player) {
+      const f = player.frame();
+      if (now - lastHud > 80) { lastHud = now; updateHud(f); }
+    }
+    vrm.update(dt);
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(tick);
+}
+
+function updateHud(f) {
+  const dg = player.engine.diagnostics();
+  const s = dg.sentence;
+  ui.stSource.textContent = `${dg.timeSource}${f.timeSource && f.timeSource !== 'none' ? `（帧：${f.timeSource}）` : ''}`;
+  ui.stState.textContent = `${dg.state} · L${dg.level}${s?.fallbackReason ? ` · ${s.fallbackReason}` : ''}`;
+  ui.stTurn.textContent = String(dg.turnId);
+  ui.stSent.textContent = s
+    ? `#${s.id} ${s.timeSource} L${s.level} 对齐 ${s.committed}/${s.syllables}${s.failed ? ' (failed)' : ''}`
+    : '—';
+  ui.stCount.textContent = `降级 ${dg.counters.fallbacks} · 对齐失败 ${dg.counters.alignFailed} · 频谱帧 ${dg.counters.spectrumFrames} · 模拟帧 ${dg.counters.simulatedFrames}`;
+  ui.stMix.textContent = `能量 ${(f.energy ?? 0).toFixed(2)} · 微笑 ${(f.smileScale ?? 1).toFixed(2)}`;
+  for (const v of ['A', 'I', 'U', 'E', 'O']) {
+    const val = f[v] ?? 0;
+    bars[v].bar.style.transform = `scaleY(${Math.max(0, Math.min(1, val))})`;
+    bars[v].val.textContent = val.toFixed(2);
+  }
+}
+
+// ---------- 启动 ----------
+globalThis.__lipsync = () => ({ player, vrm });
+ui.model.value = 'a';
+loadAvatar('a');
+setMode('idle');
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

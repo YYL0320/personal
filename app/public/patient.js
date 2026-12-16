@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { createLipSyncPlayer } from '/lipsync/player.mjs';
 
 const SAMPLE_RATE = 24000;
 
@@ -38,18 +39,19 @@ const S = {
   messages: [],            // 对话历史
   busy: false,
   ac: null,
-  playHead: 0,
-  segments: [],
   speaking: false,
-  liveSources: new Set(),
   abort: null,
   ttsAbort: null,
+  pendingNewTurn: false,   // 新一轮助手回复的第一句开流前抬 turnId（口型按 turnId 门控）
 };
+
+let LP = null; // 口型播放 / 渲染适配（首次出声时创建，AudioContext 为时钟与声源）
 
 const HINT = { idle: '按住说话', listening: '松开发送', thinking: '她在想…', speaking: '按一下可以打断' };
 
 function setMode(m, text) {
   S.mode = m;
+  LP?.setState(m);
   // 打字面板开着的时候别把版面推回去，否则输入框会跑到按钮上面
   const typing = el.sheet.classList.contains('show');
   document.body.dataset.mode = typing && m === 'idle' ? 'typing' : m;
@@ -86,6 +88,7 @@ scene.add(new THREE.AmbientLight(0xffffff, 0.62));
 
 const A = {
   vrm: null, root: null, head: new THREE.Vector3(0, 1.4, 0),
+  gltf: null, avatarId: null,
   blink: 0, blinkAt: 2.2, mouth: 0, thinkT: 0, loadToken: 0,
 };
 
@@ -154,7 +157,10 @@ async function loadAvatar(id) {
 
   A.vrm = vrm;
   A.root = root;
+  A.gltf = gltf;
+  A.avatarId = item.id;
   vrm.update(0);
+  if (LP) attachMouth(); // 换脸：重建口型写入器并换该模型标定表
 
   el.bootBar.style.width = '100%';
   setTimeout(() => {
@@ -165,125 +171,44 @@ async function loadAvatar(id) {
   return vrm;
 }
 
-// ---------- 音频分析 → 口型帧 ----------
-// 每 10ms 一帧：总能量（张嘴）+ 三频段占比（a / i / o-u 的形状）
-function analyze(f32) {
-  const hop = Math.round(SAMPLE_RATE * 0.01);
-  const nFrames = Math.max(1, Math.ceil(f32.length / hop));
-  const open = new Float32Array(nFrames);
-  const wA = new Float32Array(nFrames);
-  const wI = new Float32Array(nFrames);
-  const wU = new Float32Array(nFrames);
-
-  const a400 = 1 - Math.exp((-2 * Math.PI * 500) / SAMPLE_RATE);
-  const a1600 = 1 - Math.exp((-2 * Math.PI * 1600) / SAMPLE_RATE);
-  let lp1 = 0, lp2 = 0, i = 0;
-
-  for (let f = 0; f < nFrames; f++) {
-    let sx = 0, sl = 0, sm = 0, sh = 0, cnt = 0;
-    for (let k = 0; k < hop && i < f32.length; k++, i++) {
-      const x = f32[i];
-      lp1 += a400 * (x - lp1);
-      lp2 += a1600 * (x - lp2);
-      const low = lp1, mid = lp2 - lp1, high = x - lp2;
-      sx += x * x; sl += low * low; sm += mid * mid; sh += high * high; cnt++;
-    }
-    cnt = Math.max(cnt, 1);
-    const eL = Math.sqrt(sl / cnt), eM = Math.sqrt(sm / cnt), eH = Math.sqrt(sh / cnt);
-    const tot = eL + eM + eH + 1e-7;
-    open[f] = Math.sqrt(sx / cnt);
-    wA[f] = (eL * 0.62 + eM * 0.38) / tot;
-    wI[f] = eH / tot;
-    wU[f] = (eL / tot) * (1 - eM / tot);
-  }
-
-  // 用本句 95 分位做自适应归一化，避免小声说话嘴张不开
-  const sorted = Float32Array.from(open).sort();
-  const p95 = Math.max(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))], 0.012);
-  let env = 0;
-  for (let f = 0; f < nFrames; f++) {
-    const target = Math.pow(Math.min(1, open[f] / p95), 0.72);
-    // 起音快、收音慢，读起来才不抖
-    env += (target - env) * (target > env ? 0.72 : 0.34);
-    open[f] = env;
-  }
-  return { hopSec: hop / SAMPLE_RATE, open, wA, wI, wU, nFrames };
-}
-
+// ---------- 口型（M006：文本定形 + 声学门控 + 流式自对齐 + 四档降级） ----------
 const AC = () => {
   if (!S.ac) S.ac = new (window.AudioContext || window.webkitAudioContext)();
   if (S.ac.state === 'suspended') S.ac.resume();
   return S.ac;
 };
 
-function schedulePcm(int16) {
-  const ac = AC();
-  const f32 = new Float32Array(int16.length);
-  for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 32768;
-
-  const buf = ac.createBuffer(1, f32.length, SAMPLE_RATE);
-  buf.copyToChannel(f32, 0);
-
-  const now = ac.currentTime;
-  if (S.playHead < now + 0.03) S.playHead = now + 0.07;
-
-  const src = ac.createBufferSource();
-  src.buffer = buf;
-  src.connect(ac.destination);
-  src.start(S.playHead);
-  S.liveSources.add(src);
-  src.onended = () => S.liveSources.delete(src);
-
-  const seg = analyze(f32);
-  seg.start = S.playHead;
-  seg.dur = buf.duration;
-  S.segments.push(seg);
-  S.playHead += buf.duration;
-
-  if (!S.speaking) { S.speaking = true; setMode('speaking'); }
+// 创建口型播放适配并挂上当前形象的表情写入器（首次出声时才建 AudioContext）
+function initLipsync() {
+  if (!LP) {
+    LP = createLipSyncPlayer({ audioContext: AC() });
+    attachMouth();
+    LP.setState(S.mode);
+  }
+  return LP;
 }
 
+function attachMouth() {
+  if (!LP || !A.vrm) return;
+  LP.setModel(A.avatarId || 'a');
+  const info = LP.attach({ expressionManager: A.vrm.expressionManager, vrm: A.vrm, gltf: A.gltf });
+  if (!info.valid) console.warn('当前模型的 5 个元音通道不全：', info.missing.join(', '));
+}
+
+// 打断 / 停止：停掉已排程音源、引擎清句、口型归零（turnId 递增，迟到分片作废）
 function stopSpeaking() {
-  for (const s of S.liveSources) { try { s.stop(); } catch {} }
-  S.liveSources.clear();
-  S.segments.length = 0;
+  LP?.interrupt();
   S.speaking = false;
-  S.playHead = 0;
   A.mouth = 0;
 }
 
+// 音频播完或中断后把界面从「在说」切回去
 function prune() {
-  const ac = AC();
-  const t = ac.currentTime;
-  if (S.segments.length && t > S.segments[0].start + S.segments[0].dur + 0.4) {
-    S.segments = S.segments.filter((s) => t <= s.start + s.dur + 0.4);
-  }
-  if (!S.segments.length && S.speaking && t > S.playHead) {
+  if (!LP) return;
+  if (S.speaking && !LP.isPlaying()) {
     S.speaking = false;
     if (S.mode === 'speaking') setMode(S.busy ? 'thinking' : 'idle');
   }
-}
-
-// 取当前时刻的口型权重
-function mouthAt(t) {
-  for (const s of S.segments) {
-    if (t >= s.start && t < s.start + s.dur) {
-      const idx = (t - s.start) / s.hopSec;
-      const i0 = Math.min(s.nFrames - 1, Math.floor(idx));
-      const i1 = Math.min(s.nFrames - 1, i0 + 1);
-      const k = idx - Math.floor(idx);
-      const lerp = (arr) => arr[i0] * (1 - k) + arr[i1] * k;
-      const o = lerp(s.open);
-      const wa = lerp(s.wA), wi = lerp(s.wI), wu = lerp(s.wU);
-      return {
-        aa: o * (0.32 + 0.58 * wa) * (1 - 0.4 * wu),
-        ih: o * 0.68 * wi,
-        ou: o * 0.78 * wu,
-        energy: o,
-      };
-    }
-  }
-  return { aa: 0, ih: 0, ou: 0, energy: 0 };
 }
 
 function toBase64(u8) {
@@ -358,6 +283,7 @@ let ttsChain = Promise.resolve();
 
 function enqueueSpeak(text) {
   ttsChain = ttsChain.then(() => speakOne(text)).catch((e) => {
+    if (e?.name === 'AbortError') return;
     console.warn('TTS 失败', e);
     setLine('声音没能出来：' + e.message, true);
     setMode('idle');
@@ -367,17 +293,24 @@ function enqueueSpeak(text) {
 
 async function speakOne(text) {
   if (!text) return;
-  AC();
+  const lp = initLipsync();
+  // 新一轮助手回复：第一句开流前抬 turnId（上一轮残余音源停掉、引擎清句）
+  if (S.pendingNewTurn) { S.pendingNewTurn = false; lp.beginTurn(); }
+  // TTS 与口型共用同一份 read-form 文本（数字 / 单位 / 缩写归一化只做一次）
+  const sent = lp.beginSentence(text);
+  if (!sent) return;
+
   const ctrl = new AbortController();
   S.ttsAbort = ctrl;
   const res = await fetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text: sent.readForm }),
     signal: ctrl.signal,
   });
   if (!res.ok) throw new Error((await res.text()).slice(0, 200));
 
+  let seq = 0;
   for await (const j of sseLines(res)) {
     const b64 = j?.choices?.[0]?.delta?.audio?.data ?? j?.choices?.[0]?.message?.audio?.data;
     if (!b64) continue;
@@ -387,9 +320,14 @@ async function speakOne(text) {
     // s16le 小端 → Int16Array
     const pcm = new Int16Array(bytes.length / 2);
     for (let i = 0; i < pcm.length; i++) pcm[i] = (bytes[i * 2] | (bytes[i * 2 + 1] << 8)) << 16 >> 16;
-    // 边到边排：首块一到就开始播，不等整句生成完
-    if (pcm.length) schedulePcm(pcm);
+    // 边到边排：首块一到就开始播，不等整句生成完；同一片同时进引擎做时间轴
+    if (pcm.length) {
+      const r = lp.pushChunk(sent.sentenceId, seq++, pcm);
+      if (r.stale) return; // 已被打断：这一句不再入引擎、不再出声
+      if (r.scheduled && !S.speaking) { S.speaking = true; setMode('speaking'); }
+    }
   }
+  lp.endAudio(sent.sentenceId);
 }
 
 // ---------- 一轮对话 ----------
@@ -397,6 +335,7 @@ async function turn(userText, audioWav) {
   if (S.busy) return;
   S.busy = true;
   S.abort = new AbortController();
+  S.pendingNewTurn = true; // 这一轮助手回复开流时抬 turnId（口型与音频按回合隔离）
   setLine('');
 
   try {
@@ -614,22 +553,18 @@ function tick() {
         blinkV = Math.max(0.0001, Math.sin((1 - A.blink) * Math.PI));
       }
       em.setValue('blink', blinkV);
-      if (em.getExpression('relaxed')) em.setValue('relaxed', S.mode === 'speaking' ? 0.22 : 0.1);
-      if (em.getExpression('happy')) em.setValue('happy', S.mode === 'speaking' ? 0.14 : 0.06);
 
-      // 口型
+      // 口型：引擎输出（5 元音 + 微笑牵制）由 player 写进当前模型的表情通道
+      let lipEnergy = 0;
+      if (LP) {
+        const lf = LP.frame();
+        lipEnergy = lf.energy ?? 0;
+        A.mouth = lf.A ?? 0;
+      }
       prune();
-      const m = S.speaking ? mouthAt(AC().currentTime) : { aa: 0, ih: 0, ou: 0, energy: 0 };
-      if (!S.speaking) A.mouth += (0 - A.mouth) * 0.22;
-      else A.mouth = m.aa;
-      const sum = m.aa + m.ih + m.ou;
-      const k = sum > 1 ? 1 / sum : 1;
-      em.setValue('aa', Math.min(1, m.aa * k * 1.3));
-      em.setValue('ih', Math.min(1, m.ih * k * 1.15));
-      em.setValue('ou', Math.min(1, m.ou * k * 1.15));
 
       // 说话时嘴动带动一点颈部微动，看起来不像贴图
-      if (neck && S.speaking) neck.rotation.x += m.energy * 0.016 * Math.sin(t * 7.2);
+      if (neck && S.speaking) neck.rotation.x += lipEnergy * 0.016 * Math.sin(t * 7.2);
     }
 
     vrm.update(dt);

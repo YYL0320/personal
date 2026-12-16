@@ -12,6 +12,7 @@ import { createCiter } from '../retrieval/cite.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
 const MODELS = join(here, '..', 'avatar', 'models');
+const LIPSYNC = join(here, '..', 'avatar', 'lipsync');
 
 // 读 .env（可选的 MIMO_API_KEY / MIMO_BASE_URL / PORT）
 const envFile = join(here, '.env');
@@ -50,6 +51,7 @@ try {
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.vrm': 'application/octet-stream',
@@ -426,6 +428,10 @@ const server = createServer(async (req, res) => {
     if (p.startsWith('/models/')) {
       root = MODELS;
       rel = p.slice('/models'.length);
+    } else if (p.startsWith('/lipsync/')) {
+      // 口型模块（引擎 / 播放适配 / 调试页 / 词典数据）：与 avatar/lipsync 同源，不另存副本
+      root = LIPSYNC;
+      rel = p.slice('/lipsync'.length);
     }
     if (rel === '/' || rel === '') rel = '/index.html';
 

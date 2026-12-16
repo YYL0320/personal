@@ -4,9 +4,11 @@
 
 三部分：**形象层**（长什么样、怎么说）、**agent harness**（说什么、什么时候说）、**知识库**（懂什么）。
 
-> 当前阶段：POC 已转正为项目地基（`app/` 闭环可跑通）。延迟基线 1.5–2.5s，未达 1200ms 红线，待方案层决定；业务代码可在此基础上生长。
+> 当前阶段：地基已转正、知识库两路检索已跑通，业务回合（harness）未开工。
 >
-> 知识库这条线：**摄入已实现，检索与评测未开工**。`M002` 摄入（仍 `DRAFT`）已按设计写完（`kb/`，71 条单测 + 8 项验收全过），卡在两处实测——智谱 key 未拿到、真实材料未到，向量暂用 mock；`M003` 检索 / `M004` 评测仍未开工，评测卡在"5 份真实材料的路径还没给"。交接见 `docs/handoffs/2026-12-12-知识摄入实现交接.md`。
+> - **链路**：`app/` 三页可跑——患者视角 `patient.html`、语音链路调试 `index.html`、知识库状态与检索调试 `kb.html`。`node app/server.mjs` → :5180，或双击 `start.bat`。
+> - **延迟**：L0-A 实测「松手到开口」1787ms（真实浏览器 2285ms），四条红线 0/4。红线是否放宽到 2000ms + 思考态视觉补偿，仍挂在 `docs/main` v0.3 待定第 1 条，**不阻塞业务代码**。
+> - **知识库**：摄入（`M002`，`APPROVED` + 实现完）与检索（`M003`，实现完、文档仍 `DRAFT`）都已落地——`kb/` 71 条单测、`retrieval/` 153 条单测全绿，检索验收 8/9（第 7 条引用断言拦截依赖 `gates/`，已登记进 `M004`）。库里现有 1 份真材料（19 块，真实 `embedding-3` 向量）。评测（`M004`）仍 `DRAFT`，卡在「5 份真实材料的路径还没给」。
 
 ## 从这里开始读
 
@@ -15,7 +17,9 @@
 | 这个项目到底要做什么 | [`docs/main/README.md`](docs/main/README.md)（版本索引，v0.3 为现行方案） |
 | 当前卡点、待决问题、版本历史 | [`docs/main/README.md`](docs/main/README.md) |
 | **详细设计从哪篇读起、按什么顺序读** | [`docs/design/README.md`](docs/design/README.md)（唯一索引） |
-| 知识库怎么建、怎么查、怎么验 | [`docs/design/README.md`](docs/design/README.md)，从 `M002` 顺次读（`M001` 已作废，别读） |
+| 知识库怎么建、怎么切块、怎么发布 | [`docs/design/M002-知识摄入-v0.1.md`](docs/design/M002-知识摄入-v0.1.md)（`M001` 已作废，别读） |
+| 知识库怎么查（两路检索 / 判决 / 拒答） | [`docs/design/M003-知识检索-v0.1.md`](docs/design/M003-知识检索-v0.1.md)，代码约定看 [`retrieval/README.md`](retrieval/README.md) |
+| 知识库怎么验（验收 / 故障注入 / 评测集） | [`docs/design/M004-RAG评测-v0.1.md`](docs/design/M004-RAG评测-v0.1.md) |
 | 项目怎么跟 AI 工具协作 | [`AGENTS.md`](AGENTS.md) |
 | 术语定义（别造同义词） | [`GLOSSARY.md`](GLOSSARY.md) |
 | 已定的架构决策 | [`docs/adr/`](docs/adr/) |
@@ -23,9 +27,19 @@
 ## 目录
 
 ```
-app/              闭环应用：按住说话 → 她回话，口型跟音频走（node app/server.mjs → :5180）
+app/              闭环应用（三个页面 + 一个 Node 服务，无前端构建）
+  public/patient.html   患者视角：打开即问候、慢病随访对话（亮色、大字号）
+  public/index.html     语音链路调试：按住说话 → 口型跟音频走（暗色）
+  public/kb.html        知识库：摄入状态、检索调试区
+  server.mjs            /api/asr /api/chat /api/tts，/api/kb/* 运维接口
 avatar/           形象层：8 个候选形象、授权清单、本地渲染候选页
 tools/probe/      L0-A 探测台：ASR / LLM / TTS 首包与链路合计
+tools/retrieval-*.mjs  检索验收（九条）与本地演示
+
+kb/                知识摄入（M002）：材料 → 块 → 向量 → 发布，71 条单测
+retrieval/         知识检索（M003）：词面路 + 语义路 + 融合 + 判决，153 条单测
+config/lexicon/    词典：药名 / 口语 / 单位 / 停用词（词面路切词用，版本走内容哈希）
+data/              知识库落盘：kb.sqlite、材料原件（data/sources/）、缺口与 OOV 日志
 
 docs/main/        总体方案，按版本迭代（v0.1、v0.2、v0.3…），唯一权威位置
 docs/design/      详细设计：M### 编号文档 + 唯一索引 + 变更记录
@@ -46,15 +60,19 @@ openspec/         变更层：这次改什么、范围与验收标准
 
 ```bash
 bash avatar/download-models.sh   # 首次：拉 148MB 形象模型（不进 git）
-cd app && node server.mjs        # → http://localhost:5180，按住说话或空格
+start.bat                        # Windows：起服务并同时打开 patient + kb
+# 只开一页：start.bat patient / start.bat kb
+cd app && node server.mjs        # 手动方式 → http://localhost:5180
 ```
 
-`app/.env` 里写 `MIMO_API_KEY=sk-xxx`。探测台用法见 [`docs/poc/README.md`](docs/poc/README.md)。
+`app/.env` 里写两个 key：`MIMO_API_KEY=sk-xxx`（对话 / ASR / TTS）、`ZHIPU_API_KEY=...`（embedding）。缺 `ZHIPU_API_KEY` 时语义路自动退回 mock（向量无语义、查询必然落到 `no_hit`），**这是缺环境变量造成的假象，不是库坏了**。
+
+跑知识库相关的东西要 **Node ≥ 22.5**（用了内置 `node:sqlite`，不需要 `npm install`、不需要编译）。探测台用法见 [`docs/poc/README.md`](docs/poc/README.md)。
 
 ## 三条不能破的规矩
 
-1. **延迟红线 1.5 秒。** 首字延迟做不到就别往下写，先换供应商。
-2. **病种是配置。** 代码不认识"高血压"，只认识剧本 YAML。
+1. **延迟是红线。** 首字延迟做不到就别往下堆功能，先谈供应商。现行 1200ms 实测未达，放宽与否看 `docs/main` v0.3 待定第 1 条。
+2. **病种是配置。** 代码不认识「高血压」，只认识剧本 YAML。
 3. **拒答是代码。** 急症、剂量、诊断这三类拦截写在代码里，不写在提示词里。
 
 ## 工具链

@@ -1,0 +1,127 @@
+{
+  "meta": {
+    "version": "0.1",
+    "note": "全部数值为初始值，待 L0-B 实测回填。改值只改这里，不写进代码。",
+    "calibrated": false
+  },
+  "sampleRate": 24000,
+  "frameMs": 10,
+  "energy": {
+    "highWeight": 1.8,
+    "quantile": 0.95,
+    "minP95": 0.012,
+    "gateFloorRatio": 0.06,
+    "gateWindowMs": 20
+  },
+  "lookaheadMs": 80,
+  "latencyFallbackMs": 50,
+  "historyKeepMs": 300,
+  "debug": {
+    "maxOffsetMs": 120,
+    "minScale": 0.5,
+    "maxScale": 1.5
+  },
+  "smoothing": {
+    "attack": 60,
+    "release": 34
+  },
+  "amplitude": {
+    "floor": 0.68,
+    "volumeGain": 0.28,
+    "min": 0.65,
+    "max": 0.98
+  },
+  "caps": {
+    "channelMax": 0.96,
+    "sumMax": 1.06
+  },
+  "smile": {
+    "suppress": 0.8,
+    "restoreMs": 200,
+    "dropRate": 60
+  },
+  "tail": {
+    "ms": 35,
+    "reduceStart": 0.15,
+    "reduceEnd": 0.25
+  },
+  "liaison": {
+    "gapMs": 45,
+    "holdMs": 25,
+    "scale": 0.7
+  },
+  "bilabial": {
+    "preCloseMs": 50,
+    "closeRampMs": 28,
+    "releaseMs": 10
+  },
+  "preResponseMs": 95,
+  "onsetMs": 25,
+  "shape": {
+    "glideStart": 0.24,
+    "glideEnd": 0.8,
+    "codaNStart": 0.78,
+    "codaNEnd": 0.95,
+    "codaNgStart": 0.8,
+    "codaNgEnd": 0.92,
+    "codaAmount": {
+      "n": 0.35,
+      "ng": 0.22
+    }
+  },
+  "duration": {
+    "minMs": 130,
+    "maxMs": 260,
+    "defaultMs": 180,
+    "commitLookaheadMs": 200,
+    "failMs": 500,
+    "prescheduleMax": 3,
+    "maxGapMs": 900,
+    "styleSlow": {
+      "normal": 1.0,
+      "concern": 1.1,
+      "serious": 1.15
+    },
+    "finalRelax": 1.12,
+    "neutralRelax": 1.08,
+    "rateAdapt": 0.25
+  },
+  "selfAlign": {
+    "durationWeight": 1.0,
+    "energyWeight": 1.0,
+    "gapFrameCost": 0.002,
+    "loudGapPenalty": 8.0,
+    "durationRange": [
+      0.65,
+      1.45
+    ],
+    "targetEnergy": {
+      "normal": 0.65,
+      "low": 0.32
+    },
+    "minMeanEnergy": {
+      "normal": 0.15,
+      "low": 0.04
+    },
+    "minMaxEnergy": 0.08,
+    "activeRatioWeight": 2.5,
+    "highFloor": 0.03,
+    "highPenalty": 2.0,
+    "unplacedPenalty": 0.12
+  },
+  "spectrum": {
+    "attack": 60,
+    "release": 34,
+    "weights": {
+      "A": 0.55,
+      "I": 0.72,
+      "U": 0.62,
+      "E": 0.5,
+      "O": 0.58
+    }
+  },
+  "simulated": {
+    "pulseMs": 180
+  },
+  "vowelTest": "啊，一，乌，诶，哦，八，木。"
+}
