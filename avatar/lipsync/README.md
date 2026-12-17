@@ -1,7 +1,7 @@
 # avatar/lipsync —— 口型同步引擎（M006）
 
 对应设计：[`docs/design/M006-口型同步-v0.1.md`](../../docs/design/M006-口型同步-v0.1.md)（`DRAFT`）。
-只服务**本地渲染 VRM 路径**（`avatar/models/` 的 8 个候选）。配置里的数值均为「初始值」，`calibrated: false`，待 L0-B 实测回填。
+只服务**本地渲染 VRM 路径**（`avatar/models/` 的 8 个候选）。`displacementMm` 已由 `lipsync-calibrate.mjs` 实测回填（2026-12-17）；元音均衡系数与微笑牵制系数仍是初始值，`calibrated: false`，待 L0-B 主观标定后翻 `true`。
 
 ## 文件
 

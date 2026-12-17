@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="light" />
+<title>记忆核对 · 社区医生</title>
+<link rel="icon" href="data:," />
+<style>
+  :root {
+    --bg-0: #f8f4ed;
+    --bg-1: #ece3d6;
+    --ink: #2c2a26;
+    --ink-2: #6c675e;
+    --ink-3: #9c9587;
+    --teal: #2f8f74;
+    --teal-deep: #237a62;
+    --warm: #cf5c46;
+    --card: rgba(255, 255, 255, .84);
+    --line: rgba(44, 42, 38, .10);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 32px 20px 64px;
+    background: radial-gradient(120% 82% at 50% 0%, #fffdf9 0%, var(--bg-0) 44%, var(--bg-1) 100%);
+    color: var(--ink);
+    font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  header h1 { font-size: 22px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+  header .sub { font-size: 13px; color: var(--ink-3); }
+  .bar {
+    display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+    margin: 18px 0 22px; padding: 14px 16px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    box-shadow: 0 10px 28px rgba(74, 58, 34, .06);
+  }
+  .bar label { font-size: 13px; color: var(--ink-2); }
+  .bar input[type="text"] {
+    height: 36px; padding: 0 12px; width: 180px; border-radius: 10px;
+    border: 1px solid var(--line); background: #fff; color: var(--ink); font-size: 14px; outline: none;
+  }
+  .bar input[type="text"]:focus { border-color: rgba(47, 143, 116, .5); }
+  .bar button {
+    height: 36px; padding: 0 16px; border-radius: 10px; border: none; cursor: pointer;
+    background: var(--teal-deep); color: #fff; font-size: 13.5px;
+  }
+  .bar button.ghost { background: #fff; color: var(--ink-2); border: 1px solid var(--line); }
+  .bar .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-2); }
+  .bar .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+  .counts { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .chip {
+    font-size: 12.5px; color: var(--ink-2); padding: 5px 11px; border-radius: 999px;
+    background: rgba(255, 255, 255, .7); border: 1px solid var(--line);
+  }
+
+  section {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 16px 18px; margin-bottom: 16px; box-shadow: 0 10px 28px rgba(74, 58, 34, .05);
+  }
+  section h2 { font-size: 15px; margin: 0 0 4px; font-weight: 600; display: flex; align-items: baseline; gap: 8px; }
+  section h2 small { font-size: 12px; color: var(--ink-3); font-weight: 400; }
+  .empty { font-size: 13px; color: var(--ink-3); padding: 10px 0 4px; }
+  ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  li {
+    display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px;
+    border-radius: 11px; background: rgba(255, 255, 255, .66); border: 1px solid rgba(44, 42, 38, .06);
+  }
+  li input[type="checkbox"] { margin-top: 3px; accent-color: var(--teal-deep); }
+  .main { flex: 1; min-width: 0; }
+  .t { font-size: 13.5px; line-height: 1.55; word-break: break-word; }
+  .m { font-size: 12px; color: var(--ink-3); margin-top: 3px; word-break: break-all; }
+  .tag {
+    display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; margin-left: 6px;
+    background: rgba(47, 143, 116, .10); color: var(--teal-deep);
+  }
+  .tag.warn { background: rgba(207, 92, 70, .12); color: var(--warm); }
+  .tag.mute { background: rgba(44, 42, 38, .06); color: var(--ink-3); }
+  .foot { margin-top: 10px; display: flex; gap: 10px; align-items: center; }
+  .foot button {
+    height: 34px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(207, 92, 70, .3);
+    background: rgba(207, 92, 70, .08); color: var(--warm); font-size: 13px; cursor: pointer;
+  }
+  .foot button[disabled] { opacity: .45; cursor: default; }
+  .foot .hint { font-size: 12px; color: var(--ink-3); }
+  #toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 20px);
+    padding: 10px 18px; border-radius: 12px; background: var(--ink); color: #fff;
+    font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+  }
+  #toast.show { opacity: .92; transform: translate(-50%, 0); }
+  @media (max-width: 720px) {
+    .bar .right { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>记忆核对</h1>
+    <span class="sub">她记住了什么、什么时候记的、从哪来的；可以删。</span>
+  </header>
+
+  <div class="bar">
+    <label for="pid">患者 id</label>
+    <input id="pid" type="text" value="p_default" autocomplete="off" />
+    <label class="check"><input id="history" type="checkbox" /> 含已删除 / 已取代</label>
+    <div class="right">
+      <button id="reload" class="ghost">刷新</button>
+    </div>
+  </div>
+
+  <div class="counts" id="counts"></div>
+
+  <section>
+    <h2>画像 <small>L0 / L1 / L2 结构化事实</small></h2>
+    <ul id="profile"></ul>
+    <div class="foot">
+      <button data-kind="profile" disabled>删除选中画像</button>
+      <span class="hint">删除是软删除：行保留，标为已删除，召回与画像切片都不再取。</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>长期记忆 <small>交互偏好 / 关系 / 未闭环</small></h2>
+    <ul id="memory"></ul>
+    <div class="foot">
+      <button data-kind="memory" disabled>删除选中记忆</button>
+      <span class="hint">由这条记忆派生的情节会一起删。</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>情节 <small>会话结束时巩固出来的时间线</small></h2>
+    <ul id="events"></ul>
+    <div class="foot">
+      <button data-kind="events" disabled>删除选中情节</button>
+      <span class="hint">情节是派生数据，删除是物理删除。</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>删除审计 <small>只记 id 与原因，不记内容</small></h2>
+    <ul id="audit"></ul>
+  </section>
+</div>
+<div id="toast"></div>
+<script type="module" src="/memory.js"></script>
+</body>
+</html>

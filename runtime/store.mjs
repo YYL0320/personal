@@ -27,6 +27,42 @@ export const CONFIDENCE_BY_SOURCE = Object.freeze({
 // 事实类 kind 决定画像层：症状/用药是病情（L1），生活是 L2。L0 只有首访剧本能写。
 const LAYER_BY_KIND = Object.freeze({ symptom: 'L1', medication: 'L1', lifestyle: 'L2' });
 
+// ---------------------------------------------------------------- 长期记忆常量（C3）
+//
+// `memory_items` 放画像之外的长期记忆（`M009` §4.7 / §7.1）。画像 L0/L1/L2 仍写 `profile_items`，
+// 两者在召回时读同一个候选池，不合并表（`context-memory` design D1）。
+
+export const MEMORY_KINDS = Object.freeze([
+  'safety',
+  'condition',
+  'lifestyle',
+  'interaction',
+  'relationship',
+  'open_loop',
+]);
+
+// 敏感度默认值（`M009` §5.1）：S0 安全事实、S1 病情与生活、S2 敏感生活、S3 第三人。
+const SENSITIVITY_BY_KIND = Object.freeze({
+  safety: 'S0',
+  condition: 'S1',
+  lifestyle: 'S1',
+  interaction: 'S1',
+  relationship: 'S1',
+  open_loop: 'S1',
+});
+
+const IMPORTANCE_BY_KIND = Object.freeze({
+  safety: 0.9,
+  condition: 0.7,
+  lifestyle: 0.5,
+  interaction: 0.6,
+  relationship: 0.4,
+  open_loop: 0.8,
+});
+
+// 必须回读/轻确认的 kind：未确认只落 pending_confirm，不落值（`M009` §5.2）。
+const CONFIRM_REQUIRED_KINDS = new Set(['safety', 'interaction']);
+
 // ---------------------------------------------------------------- 小工具
 
 const json = (v) => (v == null ? null : JSON.stringify(v));
@@ -98,6 +134,20 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
 
   function getSession(id) {
     return db.one(h, 'SELECT * FROM sessions WHERE id = ?', id);
+  }
+
+  /**
+   * 关系时间线（`M009` §4.7）：只数真正聊过的会话（`turn_count > 0`）。
+   * 空开空关不算一次见面；口径在 `runtime/memory.mjs` 用，SQL 只在本文件。
+   */
+  function sessionStats(patient_id) {
+    const r = db.one(
+      h,
+      `SELECT COUNT(*) AS sessions, MIN(started_at) AS first_at, MAX(started_at) AS last_at
+       FROM sessions WHERE patient_id = ? AND turn_count > 0`,
+      patient_id
+    );
+    return { sessions: r?.sessions ?? 0, first_at: r?.first_at ?? null, last_at: r?.last_at ?? null };
   }
 
   /** 启动/定时清扫：过期的未关闭会话一律 closed(abandoned)，不假装续上（`M005` S8）。 */
@@ -578,25 +628,52 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
 
   // -------------------------------------------------------------- 读窗口
 
-  /** 画像读：P7 切片与 legacy `read_profile` 共用；只读，不写。 */
-  function listProfile(patient_id, { layer = null, limit = 50 } = {}) {
-    const rows = layer
-      ? db.all(
-          h,
-          `SELECT * FROM profile_items WHERE patient_id = ? AND layer = ? AND status <> 'deleted'
-           ORDER BY layer, key LIMIT ?`,
-          patient_id,
-          layer,
-          limit
-        )
-      : db.all(
-          h,
-          `SELECT * FROM profile_items WHERE patient_id = ? AND status <> 'deleted'
-           ORDER BY layer, key LIMIT ?`,
-          patient_id,
-          limit
-        );
+  /**
+   * 画像读：P7 切片与 legacy `read_profile` 共用；只读，不写。
+   *
+   * 默认只返回 `active` / `pending_confirm`：`superseded` 是历史，进 P7 就变成
+   * 「一边更正、一边继续引用旧值」（`M009` §5.3 / §10.2 过期率必须为 0）。
+   * 查历史要显式传 `statuses`。
+   */
+  function listProfile(patient_id, { layer = null, limit = 50, statuses = ['active', 'pending_confirm'] } = {}) {
+    const where = ['patient_id = ?'];
+    const args = [patient_id];
+    if (layer) {
+      where.push('layer = ?');
+      args.push(layer);
+    }
+    if (Array.isArray(statuses)) {
+      where.push(`status IN (${statuses.map(() => '?').join(',')})`);
+      args.push(...statuses);
+    }
+    args.push(limit);
+    const rows = db.all(
+      h,
+      `SELECT * FROM profile_items WHERE ${where.join(' AND ')} ORDER BY layer, key LIMIT ?`,
+      ...args
+    );
     return rows.map((r) => ({ ...r, needs_confirm: !!r.needs_confirm }));
+  }
+
+  // -------------------------------------------------------------- 情节巩固的会话读窗口
+  //
+  // 巩固只消费本会话产生的证据行（`memory-episodes`）；业务判断（收哪些、怎么映射）
+  // 在 `runtime/memory.mjs`，这里只负责按 `source_session_id` 取出来。
+
+  function listProfileBySession(session_id) {
+    return db
+      .all(h, 'SELECT * FROM profile_items WHERE source_session_id = ? ORDER BY layer, key', session_id)
+      .map((r) => ({ ...r, needs_confirm: !!r.needs_confirm }));
+  }
+
+  function listFactsBySession(session_id) {
+    return db.all(h, 'SELECT * FROM facts WHERE source_session_id = ? ORDER BY created_at, id', session_id);
+  }
+
+  function listReadingsBySession(session_id) {
+    return db
+      .all(h, 'SELECT * FROM readings WHERE source_session_id = ? ORDER BY measured_at, id', session_id)
+      .map((r) => ({ ...r, confirmed: !!r.confirmed }));
   }
 
   /** 患者原话进 `sessions.transcript_json`（`turns` 只存她说的，`M005` S4）。 */
@@ -626,6 +703,463 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       ...hydrateTurn(t),
       tool_calls: db.all(h, 'SELECT * FROM turn_tool_calls WHERE turn_id = ? ORDER BY seq', t.id),
     }));
+  }
+
+  // -------------------------------------------------------------- 长期记忆（C3）
+
+  /** 审计：写/删记忆各留一行，只记 id 与原因，不记被删内容（`M009` §5.6）。 */
+  function auditMemory({ patient_id, action, ids = [], reason = null, context_hash = null, at = clock() }) {
+    const id = rid('ma');
+    db.run(
+      h,
+      `INSERT INTO memory_audit (id, patient_id, actor, action, memory_ids_json, reason, context_hash, at)
+       VALUES (?,?,?,?,?,?,?,?)`,
+      id,
+      patient_id,
+      'program',
+      action,
+      json(ids),
+      reason,
+      context_hash,
+      at
+    );
+    return id;
+  }
+
+  function hydrateMemory(r) {
+    if (!r) return null;
+    return {
+      ...r,
+      value_json: unjson(r.value_json),
+      needs_confirm: !!r.needs_confirm,
+      use_count: r.use_count ?? 0,
+    };
+  }
+
+  function duplicateMemoryOf(row) {
+    return {
+      ok: true,
+      item_id: row.id,
+      status: row.status,
+      confidence: row.confidence,
+      needs_confirm: !!row.needs_confirm,
+      duplicate: true,
+    };
+  }
+
+  function confirmMemoryRow(row, value_text, value_json, confidence, at) {
+    db.run(
+      h,
+      `UPDATE memory_items SET value_text = ?, value_json = ?, confidence = ?, needs_confirm = 0,
+         status = 'active', updated_at = ? WHERE id = ?`,
+      value_text,
+      value_json,
+      confidence,
+      at,
+      row.id
+    );
+    return { ok: true, item_id: row.id, status: 'active', confidence, needs_confirm: false, duplicate: false, confirmed: true };
+  }
+
+  /**
+   * 记忆写入的唯一条路（`M009` §5.2）：模型只能提议，校验与落库都在这里。
+   *   - `safety` / `interaction` 未确认 → `pending_confirm` 且不落值；
+   *   - 其余 kind 静默写，`confidence` 由 `source_type` 赋值（调用方传分数不用）；
+   *   - 同 `(患者, kind, key)` 新值走取代链，旧值不物理删。
+   */
+  function writeMemoryTx(item, at) {
+    const kind = item.kind;
+    if (!MEMORY_KINDS.includes(kind)) {
+      return fail('invalid_args', `kind 只能是 ${MEMORY_KINDS.join(' / ')}`, { reason: 'bad_kind' });
+    }
+    if (!item.patient_id || !item.key) {
+      return fail('invalid_args', 'patient_id / kind / key 必填', { reason: 'missing_field' });
+    }
+    const source_type = item.source_type ?? 'patient_said';
+    if (!(source_type in CONFIDENCE_BY_SOURCE)) {
+      return fail('invalid_args', '未知 source_type', { reason: 'bad_source_type' });
+    }
+    const layer = item.layer ?? null;
+    if (layer != null && !['L0', 'L1', 'L2'].includes(layer)) {
+      return fail('invalid_args', 'layer 只能为空或 L0/L1/L2', { reason: 'bad_layer' });
+    }
+
+    const pending = CONFIRM_REQUIRED_KINDS.has(kind) && item.confirmed !== true;
+    // 已确认的安全/偏好记忆置信度就是 1；其余按出处分档（`M009` §5.1）
+    const confidence = pending ? null : (CONFIRM_REQUIRED_KINDS.has(kind) ? 1 : CONFIDENCE_BY_SOURCE[source_type]);
+    const value_text = pending ? null : (item.value_text ?? null);
+    const value_json = pending ? null : json(item.value_json ?? null);
+    const sensitivity = item.sensitivity ?? SENSITIVITY_BY_KIND[kind];
+    const importance = item.importance ?? IMPORTANCE_BY_KIND[kind];
+
+    // 同一来源会话的同一件事重复写 → 幂等
+    const byIdem = item.source_session_id
+      ? db.one(
+          h,
+          'SELECT * FROM memory_items WHERE source_session_id = ? AND kind = ? AND key = ?',
+          item.source_session_id,
+          kind,
+          item.key
+        )
+      : null;
+    if (byIdem) {
+      if (!pending && byIdem.status === 'pending_confirm') {
+        return confirmMemoryRow(byIdem, value_text, value_json, confidence, at);
+      }
+      return duplicateMemoryOf(byIdem);
+    }
+
+    const alive = db.one(
+      h,
+      `SELECT * FROM memory_items WHERE patient_id = ? AND kind = ? AND key = ?
+         AND status IN ('active','pending_confirm')`,
+      item.patient_id,
+      kind,
+      item.key
+    );
+    let supersedes_id = item.supersedes_id ?? null;
+    let id = item.id ?? null;
+
+    if (alive) {
+      if (alive.status === 'pending_confirm') {
+        return pending ? duplicateMemoryOf(alive) : confirmMemoryRow(alive, value_text, value_json, confidence, at);
+      }
+      if (alive.value_text === value_text && (alive.value_json ?? null) === value_json && alive.confidence === confidence) {
+        return duplicateMemoryOf(alive);
+      }
+      db.run(h, "UPDATE memory_items SET valid_to = ?, status = 'superseded', updated_at = ? WHERE id = ?", at, at, alive.id);
+      supersedes_id = alive.id;
+    }
+
+    id = id ?? rid('mi');
+    db.run(
+      h,
+      `INSERT INTO memory_items (id, patient_id, kind, layer, key, value_text, value_json, confidence,
+         importance, sensitivity, source_type, source_session_id, source_turn_id, valid_from,
+         supersedes_id, status, needs_confirm, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id,
+      item.patient_id,
+      kind,
+      layer,
+      item.key,
+      value_text,
+      value_json,
+      confidence,
+      importance,
+      sensitivity,
+      source_type,
+      item.source_session_id ?? null,
+      item.source_turn_id ?? null,
+      item.valid_from ?? at,
+      supersedes_id,
+      pending ? 'pending_confirm' : 'active',
+      pending ? 1 : 0,
+      at,
+      at
+    );
+    if (supersedes_id) {
+      db.run(
+        h,
+        'INSERT INTO memory_links (from_id, to_id, relation, created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING',
+        id,
+        supersedes_id,
+        'supersedes',
+        at
+      );
+    }
+    auditMemory({ patient_id: item.patient_id, action: 'write', ids: [id], reason: item.reason ?? null, at });
+    return {
+      ok: true,
+      item_id: id,
+      status: pending ? 'pending_confirm' : 'active',
+      confidence,
+      needs_confirm: pending,
+      duplicate: false,
+    };
+  }
+
+  function proposeMemory(item = {}) {
+    const at = clock();
+    try {
+      inject('memory', item);
+      return db.tx(h, () => writeMemoryTx(item, at));
+    } catch (e) {
+      const outbox_id = enqueueOutbox({
+        session_id: item.source_session_id ?? null,
+        kind: 'memory_item',
+        payload: item,
+        error: textOf(e),
+      });
+      return { ok: true, pending: true, outbox_id, duplicate: false };
+    }
+  }
+
+  /** 召回候选来源：默认只给活着的（`active` / `pending_confirm`），历史要显式要。 */
+  function listMemoryItems(patient_id, { statuses = ['active', 'pending_confirm'], kinds = null, limit = 500 } = {}) {    const where = ['patient_id = ?'];
+    const args = [patient_id];
+    if (Array.isArray(statuses) && statuses.length) {
+      where.push(`status IN (${statuses.map(() => '?').join(',')})`);
+      args.push(...statuses);
+    }
+    if (Array.isArray(kinds) && kinds.length) {
+      where.push(`kind IN (${kinds.map(() => '?').join(',')})`);
+      args.push(...kinds);
+    }
+    args.push(limit);
+    return db
+      .all(h, `SELECT * FROM memory_items WHERE ${where.join(' AND ')} ORDER BY valid_from DESC, id LIMIT ?`, ...args)
+      .map(hydrateMemory);
+  }
+
+  /** 情节记忆：巩固时写，召回时按时间倒序取。 `(患者, 会话, 类型, 标题)` 幂等。 */
+  function appendMemoryEvent(event = {}) {
+    const at = clock();
+    const id = event.id ?? rid('me');
+    const occurred_at = event.occurred_at ?? at;
+    db.run(
+      h,
+      `INSERT INTO memory_events (id, patient_id, session_id, event_type, title, summary, details_json,
+         occurred_at, source_turn_ids, importance, sensitivity, decay_at, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT DO NOTHING`,
+      id,
+      event.patient_id,
+      event.session_id ?? null,
+      event.event_type,
+      event.title,
+      event.summary ?? null,
+      json(event.details ?? null),
+      occurred_at,
+      json(event.source_turn_ids ?? null),
+      event.importance ?? null,
+      event.sensitivity ?? null,
+      event.decay_at ?? null,
+      at
+    );
+    const row = db.one(
+      h,
+      'SELECT * FROM memory_events WHERE patient_id = ? AND session_id IS ? AND event_type = ? AND title = ?',
+      event.patient_id,
+      event.session_id ?? null,
+      event.event_type,
+      event.title
+    );
+    return { ok: true, event_id: row?.id ?? id, duplicate: row?.id !== id };
+  }
+
+  function listMemoryEvents(patient_id, { limit = 50, since = null } = {}) {
+    const rows = since == null
+      ? db.all(h, 'SELECT * FROM memory_events WHERE patient_id = ? ORDER BY occurred_at DESC, id LIMIT ?', patient_id, limit)
+      : db.all(
+          h,
+          'SELECT * FROM memory_events WHERE patient_id = ? AND occurred_at >= ? ORDER BY occurred_at DESC, id LIMIT ?',
+          patient_id,
+          since,
+          limit
+        );
+    return rows.map((r) => ({ ...r, details: unjson(r.details_json), source_turn_ids: unjson(r.source_turn_ids) }));
+  }
+
+  /** 召回命中后回写使用记录（衰减与「用过没有」的依据）。 */
+  function touchMemoryUse(ids = [], at = clock()) {
+    if (!ids.length) return { ok: true, touched: 0 };
+    const r = db.run(
+      h,
+      `UPDATE memory_items SET last_used_at = ?, use_count = use_count + 1
+       WHERE id IN (${ids.map(() => '?').join(',')})`,
+      at,
+      ...ids
+    );
+    return { ok: true, touched: r.changes };
+  }
+
+  /** 患者列表（衰减批处理用；只给 id，不碰内容）。 */
+  function listPatients({ limit = 500 } = {}) {
+    return db.all(h, 'SELECT id FROM patient ORDER BY id LIMIT ?', limit).map((r) => r.id);
+  }
+
+  /**
+   * 衰减归档（`M009` §5.6）：只置 `decay_at`，不删行、不改 `status`；
+   * 召回到此为止，历史与审计照旧。已归档的不重复写。
+   */
+  function archiveMemory({ patient_id, ids = [], at = clock(), reason = 'decay' } = {}) {
+    if (!patient_id || !ids.length) {
+      return fail('invalid_args', 'archiveMemory 需要 patient_id 与非空 ids', { reason: 'missing_field' });
+    }
+    try {
+      return db.tx(h, () => {
+        const r = db.run(
+          h,
+          `UPDATE memory_items SET decay_at = ?, updated_at = ?
+           WHERE patient_id = ? AND id IN (${ids.map(() => '?').join(',')}) AND decay_at IS NULL`,
+          at,
+          at,
+          patient_id,
+          ...ids
+        );
+        const audit_id = auditMemory({ patient_id, action: 'update', ids, reason, at });
+        return { ok: true, archived: r.changes, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  /** 情节的预计归档时间回填（只填空值，不改已有）。 */
+  function markEventDecay({ patient_id, ids = [], decay_at } = {}) {
+    if (!patient_id || !ids.length || !Number.isFinite(decay_at)) {
+      return fail('invalid_args', 'markEventDecay 需要 patient_id、ids 与 decay_at', { reason: 'missing_field' });
+    }
+    try {
+      const r = db.run(
+        h,
+        `UPDATE memory_events SET decay_at = ?
+         WHERE patient_id = ? AND id IN (${ids.map(() => '?').join(',')}) AND decay_at IS NULL`,
+        decay_at,
+        patient_id,
+        ...ids
+      );
+      return { ok: true, marked: r.changes };
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  /** 保守合并：只写链接，不改两条证据本身（`M009` §5.6）。 */
+  function linkMemoryEvents({ patient_id, from_id, to_id, relation = 'supports', at = clock() } = {}) {
+    if (!patient_id || !from_id || !to_id || from_id === to_id) {
+      return fail('invalid_args', 'linkMemoryEvents 需要 patient_id 与两个不同 id', { reason: 'missing_field' });
+    }
+    const rows = db.all(h, 'SELECT id FROM memory_events WHERE patient_id = ? AND id IN (?, ?)', patient_id, from_id, to_id);
+    if (rows.length !== 2) return fail('not_found', '两个情节必须同属一个患者', { reason: 'not_found' });
+    try {
+      db.run(
+        h,
+        'INSERT INTO memory_links (from_id, to_id, relation, created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING',
+        from_id,
+        to_id,
+        relation,
+        at
+      );
+      return { ok: true, link: { from_id, to_id, relation } };
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  /** 读出某条情节的链接（验收与页面核对用）。 */
+  function listMemoryLinks(from_id) {
+    return db.all(h, 'SELECT from_id, to_id, relation, created_at FROM memory_links WHERE from_id = ?', from_id);
+  }
+
+  /**
+   * 派生情节清理（`M009` §5.6「派生数据要重算或标 stale」）：
+   * 证据行被删后，`details_json.ref_id` 指向它的情节一并物理删除——情节无状态列，
+   * 且它本身就是派生数据；保留它等于「删了记忆、情节还在」。
+   */
+  function purgeDerivedEvents(patient_id, ref_ids) {
+    if (!ref_ids.length) return 0;
+    const wanted = new Set(ref_ids);
+    const rows = db.all(h, 'SELECT id, details_json FROM memory_events WHERE patient_id = ?', patient_id);
+    const victim = rows
+      .filter((r) => {
+        const d = unjson(r.details_json);
+        return d && wanted.has(d.ref_id);
+      })
+      .map((r) => r.id);
+    if (!victim.length) return 0;
+    db.run(
+      h,
+      `DELETE FROM memory_events WHERE patient_id = ? AND id IN (${victim.map(() => '?').join(',')})`,
+      patient_id,
+      ...victim
+    );
+    return victim.length;
+  }
+
+  /**
+   * 遗忘：软删除 + 审计，不物理删（`M009` §5.6）。
+   * `valid_to` 同步置为删除时刻，历史查询还能看见「什么时候失效的」，但召回与 P7 都不会再取。
+   * 由这些条目派生的情节跟着删，`derived_events` 报删了几条。
+   */
+  function deleteMemory({ patient_id, ids = [], reason = 'patient_request' } = {}) {
+    if (!patient_id || !ids.length) {
+      return fail('invalid_args', 'deleteMemory 需要 patient_id 与非空 ids', { reason: 'missing_field' });
+    }
+    const at = clock();
+    try {
+      return db.tx(h, () => {
+        const r = db.run(
+          h,
+          `UPDATE memory_items SET status = 'deleted', needs_confirm = 0, valid_to = ?, updated_at = ?
+           WHERE patient_id = ? AND id IN (${ids.map(() => '?').join(',')}) AND status <> 'deleted'`,
+          at,
+          at,
+          patient_id,
+          ...ids
+        );
+        const derived_events = r.changes ? purgeDerivedEvents(patient_id, ids) : 0;
+        const audit_id = auditMemory({ patient_id, action: 'delete', ids, reason, at });
+        return { ok: true, deleted: r.changes, derived_events, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  /** 画像删除：与 `deleteMemory` 同口径（软删除 + 审计 + 派生情节清理）。 */
+  function deleteProfile({ patient_id, ids = [], reason = 'patient_request' } = {}) {
+    if (!patient_id || !ids.length) {
+      return fail('invalid_args', 'deleteProfile 需要 patient_id 与非空 ids', { reason: 'missing_field' });
+    }
+    const at = clock();
+    try {
+      return db.tx(h, () => {
+        const r = db.run(
+          h,
+          `UPDATE profile_items SET status = 'deleted', needs_confirm = 0, valid_to = ?, updated_at = ?
+           WHERE patient_id = ? AND id IN (${ids.map(() => '?').join(',')}) AND status <> 'deleted'`,
+          at,
+          at,
+          patient_id,
+          ...ids
+        );
+        const derived_events = r.changes ? purgeDerivedEvents(patient_id, ids) : 0;
+        const audit_id = auditMemory({ patient_id, action: 'delete', ids, reason, at });
+        return { ok: true, deleted: r.changes, derived_events, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  /** 情节删除：派生数据物理删，审计留 id 与原因（不记标题与内容）。 */
+  function deleteMemoryEvents({ patient_id, ids = [], reason = 'patient_request' } = {}) {
+    if (!patient_id || !ids.length) {
+      return fail('invalid_args', 'deleteMemoryEvents 需要 patient_id 与非空 ids', { reason: 'missing_field' });
+    }
+    const at = clock();
+    try {
+      return db.tx(h, () => {
+        const r = db.run(
+          h,
+          `DELETE FROM memory_events WHERE patient_id = ? AND id IN (${ids.map(() => '?').join(',')})`,
+          patient_id,
+          ...ids
+        );
+        const audit_id = auditMemory({ patient_id, action: 'delete', ids, reason, at });
+        return { ok: true, deleted: r.changes, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
+  function listMemoryAudit(patient_id, { limit = 50 } = {}) {
+    return db
+      .all(h, 'SELECT * FROM memory_audit WHERE patient_id = ? ORDER BY at DESC, rowid DESC LIMIT ?', patient_id, limit)
+      .map((r) => ({ ...r, memory_ids: unjson(r.memory_ids_json) ?? [] }));
   }
 
   // -------------------------------------------------------------- 会话记忆 / 台账
@@ -691,8 +1225,23 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     return { ok: true, evidence_id: id };
   }
 
-  function listEvidence(session_id) {
-    return db.all(h, 'SELECT * FROM evidence_ledger WHERE session_id = ? ORDER BY at, id', session_id);
+  /**
+   * 证据台账读窗口（`M009` §4.5 / C6）。
+   * `before_turn_no` 给 P13 用：回合开始时只该看见「之前回合」查过的东西；
+   * 行不可变，回放用同一口径重建即可（`evidence-ledger` design D4）。
+   */
+  function listEvidence(session_id, { before_turn_no = null, limit = 20 } = {}) {
+    const rows =
+      before_turn_no == null
+        ? db.all(h, 'SELECT * FROM evidence_ledger WHERE session_id = ? ORDER BY at, id', session_id)
+        : db.all(
+            h,
+            `SELECT e.*, t.turn_no FROM evidence_ledger e JOIN turns t ON t.id = e.turn_id
+             WHERE e.session_id = ? AND t.turn_no < ? ORDER BY e.at, e.id`,
+            session_id,
+            before_turn_no
+          );
+    return limit > 0 ? rows.slice(-limit) : rows;
   }
 
   function appendContextManifest({ turn_id, context_hash, dropped = null }) {
@@ -773,6 +1322,7 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     now: clock,
     ensurePatient,
     getSession,
+    sessionStats,
     openSession,
     touchSession,
     closeSession,
@@ -787,6 +1337,23 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     proposeProfileItem,
     recordReading,
     listProfile,
+    listProfileBySession,
+    listFactsBySession,
+    listReadingsBySession,
+    proposeMemory,
+    listMemoryItems,
+    appendMemoryEvent,
+    listMemoryEvents,
+    touchMemoryUse,
+    listPatients,
+    archiveMemory,
+    markEventDecay,
+    linkMemoryEvents,
+    listMemoryLinks,
+    deleteMemory,
+    deleteProfile,
+    deleteMemoryEvents,
+    listMemoryAudit,
     appendTranscript,
     getTranscript,
     recentTurns,

@@ -8,6 +8,8 @@ import { join, extname, dirname, normalize, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createKb } from '../kb/index.mjs';
 import { createCiter } from '../retrieval/cite.mjs';
+import { createMount } from './mount.mjs';
+import { memoryView } from '../runtime/memory.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
@@ -97,17 +99,28 @@ const parseJson = (s) => {
 };
 
 /** 患者库按需打开：没跑过回合就不建库（调试台不该有副作用）。 */
-async function withPatientStore(fn) {
-  if (!existsSync(PATIENT_DB)) return { ok: true, empty: true, note: '患者库还没建（先跑一回合）' };
-  const pdb = await import('../runtime/db.mjs');
-  const { createStore } = await import('../runtime/store.mjs');
-  const h = pdb.open(PATIENT_DB);
-  const store = createStore(h);
-  try {
-    return await fn({ pdb, h, store });
-  } finally {
-    pdb.close(h);
+let mountInstance = null;
+/** 生产回合与调试台共用同一个 store 句柄：WAL 下两个写者会互相等锁。 */
+function getMount() {
+  if (!mountInstance) {
+    mountInstance = createMount({ kb, log: (...a) => console.log('[mount]', ...a) });
   }
+  return mountInstance;
+}
+
+async function withPatientStore(fn) {
+  if (!mountInstance && !existsSync(PATIENT_DB)) return { ok: true, empty: true, note: '患者库还没建（先跑一回合）' };
+  const pdb = await import('../runtime/db.mjs');
+  const store = getMount().store;
+  return fn({ pdb, h: store.db, store });
+}
+
+// 启动即建挂载：清扫 35 分钟硬断的残留会话（`M005` S8）；起不来不拦服务，端点回 503
+try {
+  getMount();
+  console.log(`患者库就绪 → ${PATIENT_DB}`);
+} catch (e) {
+  console.error(`患者库未就绪：${e?.message || e}（/api/session/* 会返回 503）`);
 }
 
 async function harnessState(req) {
@@ -326,6 +339,144 @@ const server = createServer(async (req, res) => {
 
     if (p === '/api/config') {
       return json(res, 200, { models: MODEL, tts: { sampleRate: 24000, channels: 1, bits: 16 } });
+    }
+
+    // ---------- 患者端会话（app-mount）：刷新/30 分钟内重连续上同一单元 ----------
+    if (p === '/api/session/open' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req, 16 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const patient_id = String(body?.patient_id ?? 'p_default').slice(0, 64);
+      try {
+        return json(res, 200, getMount().openForPatient(patient_id));
+      } catch (e) {
+        return json(res, 503, { error: String(e?.message || e), code: 'mount_unavailable' });
+      }
+    }
+
+    if (p === '/api/session/turn' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const session_id = String(body?.session_id ?? '');
+      const text = String(body?.text ?? '').trim();
+      if (!session_id) return json(res, 400, { error: 'session_id required', code: 'bad_request' });
+      if (!text) return json(res, 400, { error: 'text required', code: 'bad_request' });
+      if (text.length > 500) return json(res, 400, { error: 'text 超过 500 字', code: 'bad_request' });
+
+      // 打断：客户端断开即让循环看见 is_active=false（在途模型调用随之中止）
+      let closed = false;
+      res.on('close', () => {
+        closed = true;
+      });
+      try {
+        const out = await getMount().runTurn({ session_id, patient_text: text, is_active: () => !closed });
+        return json(res, out.status ?? 200, out);
+      } catch (e) {
+        return json(res, 503, { error: String(e?.message || e), code: 'mount_unavailable' });
+      }
+    }
+
+    if (p === '/api/session/close' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req, 16 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const session_id = String(body?.session_id ?? '');
+      if (!session_id) return json(res, 400, { error: 'session_id required', code: 'bad_request' });
+      try {
+        return json(res, 200, getMount().closeSession({ session_id, reason: 'user_closed' }));
+      } catch (e) {
+        return json(res, 503, { error: String(e?.message || e), code: 'mount_unavailable' });
+      }
+    }
+
+    // ---------- 记忆治理页（memory-page）：可见 / 可删，本机核对用 ----------
+    // 没有身份体系：与患者端一样靠默认 127.0.0.1 绑定，不在这里新增鉴权面。
+    if (p === '/api/memory' && req.method === 'GET') {
+      const patient_id = String(url.searchParams.get('patient_id') ?? '').trim().slice(0, 64);
+      if (!patient_id) return json(res, 400, { error: 'patient_id required', code: 'bad_request' });
+      const history = ['1', 'true', 'yes'].includes(String(url.searchParams.get('history') ?? '').toLowerCase());
+      return withPatientStore(({ store }) => json(res, 200, memoryView({ store, patient_id, history }))).then((r) => {
+        if (r && r.empty) {
+          return json(res, 200, {
+            ok: true,
+            patient_id,
+            history,
+            empty: true,
+            profile: [],
+            memory: [],
+            events: [],
+            audit: [],
+            counts: { profile: 0, memory: 0, events: 0, audit: 0 },
+            note: r.note,
+          });
+        }
+      });
+    }
+
+    if (p === '/api/memory/delete' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const patient_id = String(body?.patient_id ?? '').trim().slice(0, 64);
+      const idList = (v) =>
+        Array.isArray(v)
+          ? [...new Set(v.map((x) => String(x ?? '').trim()).filter(Boolean))].slice(0, 200)
+          : [];
+      const profile_ids = idList(body?.profile_ids);
+      const memory_ids = idList(body?.memory_ids);
+      const event_ids = idList(body?.event_ids);
+      const reason = String(body?.reason ?? 'patient_request').trim().slice(0, 200) || 'patient_request';
+      if (!patient_id) return json(res, 400, { error: 'patient_id required', code: 'bad_request' });
+      if (!profile_ids.length && !memory_ids.length && !event_ids.length) {
+        return json(res, 400, { error: 'profile_ids / memory_ids / event_ids 至少给一类', code: 'bad_request' });
+      }
+
+      return withPatientStore(({ store }) => {
+        const out = { ok: true, deleted: { profile: 0, memory: 0, events: 0, derived_events: 0 }, audit_ids: [] };
+        const run = (kind, fn) => {
+          try {
+            const r = fn();
+            if (!r || r.ok === false) {
+              out.ok = false;
+              out.errors = [...(out.errors ?? []), { kind, code: r?.error?.code ?? 'delete_failed', message: r?.error?.message ?? null }];
+              return;
+            }
+            out.deleted[kind] = r.deleted ?? 0;
+            if (r.derived_events) out.deleted.derived_events += r.derived_events;
+            if (r.audit_id) out.audit_ids.push(r.audit_id);
+          } catch (e) {
+            out.ok = false;
+            out.errors = [...(out.errors ?? []), { kind, message: String(e?.message || e) }];
+          }
+        };
+        if (profile_ids.length) run('profile', () => store.deleteProfile({ patient_id, ids: profile_ids, reason }));
+        if (memory_ids.length) run('memory', () => store.deleteMemory({ patient_id, ids: memory_ids, reason }));
+        if (event_ids.length) run('events', () => store.deleteMemoryEvents({ patient_id, ids: event_ids, reason }));
+        json(res, out.ok ? 200 : 500, out);
+      }).then((r) => {
+        if (r && r.empty) {
+          return json(res, 200, {
+            ok: true,
+            empty: true,
+            deleted: { profile: 0, memory: 0, events: 0, derived_events: 0 },
+            audit_ids: [],
+            note: r.note,
+          });
+        }
+      });
     }
 
     // ---------- Agent harness 调试台（只读台 + 重放，`M007` §8 / tasks 5.2）----------

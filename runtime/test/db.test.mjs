@@ -1,4 +1,4 @@
-// patient-store tasks 1.1–1.5：打开、迁移、快照、13 张表、索引计划。
+// patient-store tasks 1.1–1.5 + context-memory 迁移 v2：打开、迁移、快照、表结构、索引计划。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import * as db from '../db.mjs';
+
+const LATEST = db.MIGRATIONS.at(-1).version;
 
 const T13 = [
   'patient',
@@ -24,6 +26,9 @@ const T13 = [
   'evidence_ledger',
   'context_manifest',
 ];
+
+// C3 的长期记忆四表（M009 §7.1）：迁移 v2 新建，与首迁的 13 张并存
+const MEMORY4 = ['memory_items', 'memory_events', 'memory_links', 'memory_audit'];
 
 function tmpDir() {
   return mkdtempSync(join(tmpdir(), 'patient-db-'));
@@ -46,7 +51,7 @@ test('1.1 打开即建库，journal_mode 为 wal', () => {
   try {
     assert.ok(existsSync(file), '库文件应被创建');
     assert.equal(db.one(h, 'PRAGMA journal_mode').journal_mode, 'wal');
-    assert.equal(db.schemaVersion(h), 1);
+    assert.equal(db.schemaVersion(h), LATEST);
   } finally {
     db.close(h);
     rmSync(dir, { recursive: true, force: true });
@@ -56,20 +61,20 @@ test('1.1 打开即建库，journal_mode 为 wal', () => {
 test('1.2 迁移只前进：重复跑不动，坏迁移整条回滚且不动 schema_version', () => {
   withDb((h) => {
     const again = db.migrate(h, { snapshot: false });
-    assert.deepEqual(again, { from: 1, to: 1, applied: [], snapshot: null });
-    assert.equal(db.schemaVersion(h), 1);
-    assert.equal(db.listApplied(h).length, 1);
+    assert.deepEqual(again, { from: LATEST, to: LATEST, applied: [], snapshot: null });
+    assert.equal(db.schemaVersion(h), LATEST);
+    assert.equal(db.listApplied(h).length, db.MIGRATIONS.length);
 
     const broken = [
       ...db.MIGRATIONS,
       {
-        version: 2,
+        version: LATEST + 1,
         name: 'broken',
         sql: 'CREATE TABLE should_not_exist (id TEXT);\nCREATE TABLE broken (',
       },
     ];
     assert.throws(() => db.migrate(h, { migrations: broken, snapshot: false }));
-    assert.equal(db.schemaVersion(h), 1);
+    assert.equal(db.schemaVersion(h), LATEST);
     assert.equal(db.one(h, "SELECT name FROM sqlite_master WHERE name = 'should_not_exist'"), null);
   });
 });
@@ -114,19 +119,22 @@ test('1.3 迁移前留快照，快照能被打开；快照失败迁移不开始'
   }
 });
 
-test('1.4 首迁 13 张表：session_memory 恰 8 列、evidence_ledger 是表、无 memory_*、外键无悬空', () => {
+test('1.4 表结构：首迁 13 张 + 迁移 v2 四张记忆表，session_memory 恰 8 列，外键无悬空', () => {
   withDb((h) => {
     const { tables, columns } = db.describe(h);
     const names = tables.filter((t) => t.type === 'table').map((t) => t.name).sort();
-    assert.deepEqual(names, [...T13].sort());
-    assert.equal(columns.session_memory.length, 8);
+    assert.deepEqual(names, [...T13, ...MEMORY4].sort());
+    assert.equal(columns.session_memory.length, 8, '三张最小表只许加列，不许在 C3 里改列');
     assert.ok(columns.session_memory.includes('tool_ledger_json'));
     assert.ok(columns.evidence_ledger.includes('result_id'));
     assert.equal(tables.find((t) => t.name === 'evidence_ledger').type, 'table');
 
-    for (const t of ['memory_items', 'memory_events', 'memory_links', 'memory_audit']) {
-      assert.equal(tables.find((x) => x.name === t), undefined, `${t} 归 C3，不该在首迁出现`);
+    for (const t of MEMORY4) assert.equal(tables.find((x) => x.name === t)?.type, 'table', `${t} 应由迁移 v2 建好`);
+    for (const col of ['kind', 'key', 'value_text', 'supersedes_id', 'valid_to', 'sensitivity', 'status']) {
+      assert.ok(columns.memory_items.includes(col), `memory_items 缺列 ${col}`);
     }
+    assert.ok(columns.memory_events.includes('occurred_at'));
+    assert.ok(columns.memory_audit.includes('action'));
     assert.deepEqual(db.foreignKeyViolations(h), []);
   });
 });
@@ -147,6 +155,14 @@ test('1.5 四条热查询走索引，不出现全表扫', () => {
     const audit = plan('SELECT * FROM turn_tool_calls WHERE turn_id = ? ORDER BY seq');
     assert.match(audit, /idx_turn_tool_calls_turn_seq/);
 
-    for (const p of [recent, outbox, readings, audit]) assert.doesNotMatch(p, /SCAN (turns|outbox|readings|turn_tool_calls)\b/);
+    // 召回两条热查询（M009 §7.2）：患者 + 状态、情节按发生时间
+    const memory = plan("SELECT * FROM memory_items WHERE patient_id = ? AND status IN ('active','pending_confirm')");
+    assert.match(memory, /idx_memory_/);
+    const events = plan('SELECT * FROM memory_events WHERE patient_id = ? ORDER BY occurred_at DESC LIMIT ?');
+    assert.match(events, /idx_memory_events_patient_time/);
+
+    for (const p of [recent, outbox, readings, audit, memory, events]) {
+      assert.doesNotMatch(p, /SCAN (turns|outbox|readings|turn_tool_calls|memory_items|memory_events)\b/);
+    }
   });
 });

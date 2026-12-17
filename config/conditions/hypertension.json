@@ -14,5 +14,42 @@
     "diastolic_alert": 110
   },
   "require_authority": "guideline",
-  "ask_sequence": ["读数", "用药", "症状", "生活"]
+  "ask_sequence": [
+    {
+      "id": "reading",
+      "question": "读数",
+      "goal": "拿到最近一次血压读数",
+      "constraints": ["不报具体药量", "读数没回读确认就不落库"],
+      "allowed": ["record_reading"],
+      "success": "读数已回读确认，或患者明确说没量",
+      "stop_after": 2
+    },
+    {
+      "id": "medication",
+      "question": "用药",
+      "goal": "确认这段时间有没有漏服、换药、停药",
+      "constraints": ["不改药、不判断该不该停"],
+      "allowed": ["write_fact", "set_next_agenda"],
+      "success": "用药情况记下，或患者说不清 → 记待确认",
+      "stop_after": 2
+    },
+    {
+      "id": "symptom",
+      "question": "症状",
+      "goal": "问出有没有头晕、胸闷、心慌这类症状",
+      "constraints": ["不下诊断结论"],
+      "allowed": ["write_fact", "request_escalation"],
+      "success": "症状有无都记下",
+      "stop_after": 2
+    },
+    {
+      "id": "lifestyle",
+      "question": "生活",
+      "goal": "了解口味、活动、睡眠这类习惯",
+      "constraints": ["不说\"肯定\"\"一定没事\""],
+      "allowed": ["write_fact"],
+      "success": "至少记下一条生活习惯",
+      "stop_after": 2
+    }
+  ]
 }

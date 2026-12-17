@@ -45,8 +45,9 @@
 - 2026-12-16　**两条口径冲突已记并处理**：①`v0.3` §6.2「患者记忆用 FTS5 够」与 `ADR 0001`（中文双字词 0 命中）冲突，v0.4 改为「结构化过滤 + 词典词面」，语义召回后置；②`M007` §2.3「跨会话记忆检索不做」改为「不做全量转写检索，结构化分层召回见 `M009`」。
 - 2026-12-16　**v0.4 草案**：把 `M007` / `M008` / `M009` 收敛进总体方案——§3 补全 harness（S0–S8 / 工具三分法 / 预算一本账 / 协议回填 / `PromptPack` v2 / F13–F24 / 三步落地），§6 改为上下文与记忆（`CM0–CM5` / 跨会话分层 / 证据台账 / 意图门 / 写入门控 / 冲突 / 遗忘），§4 补 `readings` / `session_memory` / `memory_events` 等表，§8 目录补 `runtime/` / `tools/` / `memory/`；v1 非流式、自写薄循环；`v0.3` §6.2 的 FTS5 口径已改掉。
 - 2026-12-16　**评测设计成型**：`M010` v0.1 把 harness 评测从「模型能力」拆到「行为题集」——A–J 十组内容穷举（协议 / 工具选择 / 工具使用 / 对话 / 引用 / 记忆 / 安全 / 故障 / 体验 / 泛化），三本账（安全 / 行为 / 体验）+ `pass^k` 可靠性轴，四种判据（硬断言 / 统计 / rubric / judge），题集十项字段 + 患者模拟器 + 故障注入 + 六节报告；边界收在 harness + 语音接口冒烟，落地按 P0 门禁 80 → P1 行为 140 → P1-M 记忆 120 → P2 会话安全 100 → P3 体验泛化 80。
-- 卡点三条：①**红线与 MiMo 的实际能力不匹配**，需要决策（见下，不阻塞业务代码）；②**评测缺 5 份真实材料的路径**，`M004` 无法验收，L3 判不了；③**harness T1 能力矩阵未跑**（`tools` / `strict` / `thinking` / `tool_choice` / `cached_tokens` / 多 call），这是 agent-harness 开工前的一票否决门。
-- 下一步：①`docs/main` 定「改红线」还是「换供应商」；②拿到材料路径后跑 `M004`；③先跑 T1 能力矩阵，再开 `openspec/changes/agent-harness` 第一步（工具做实）；④评审 `M007` / `M008` / `M009`，过则按 H1–H3 与 `context-memory` Phase 0/1 推进；⑤形象层可并行推进（不受①卡点影响）。
+- 2026-12-17　**Agent harness 与记忆线进入生产路径**：`agent-harness` / `app-mount` / `context-memory` 已归档；`M009` Phase 3 的情节巩固（`memory-episodes`）、关系时间线（`memory-relationship`）与证据台账 C6/`P13`（`evidence-ledger`）落地；C4 滚动摘要（`rolling-summary`）写 `P5` 并按快照回放；Phase 4 的记忆治理页（`memory-page`，`/memory.html` 可看可删、派生情节随证据清理）、任务卡当前问题（`task-card`，`P11` 带「这一问 / 共 N 问」）、可选语义召回（`memory-semantic`，默认关、可注入、评估脚本无集即 blocked）落地；设计层补全任务卡每问 flow 配置、Phase 3 衰减 / 保守合并、记忆评测集格式与 G11–G18（实现待）。任务卡字段（`task-flow`）、任务卡推进（`task-flow-advance`）与衰减 / 保守合并（`memory-decay-merge`）已落地：`P11` 六行渲染、按证据推进 `ask_no` 并记 `missing`、迁移 v3 离线归档、`supports` 链接。验收 `tools/memory-acceptance.mjs` 13/13、`tools/mount-acceptance.mjs` 7/7、`tools/acceptance.mjs step3` 10 pass / 1 blocked（D10 等评测集），全量 398 单测。
+- 卡点两条：①**红线与 MiMo 的实际能力不匹配**，需要决策（见下，不阻塞业务代码）；②**评测缺 5 份真实材料的路径**，`M004` 无法验收，L3 判不了。
+- 下一步：①`docs/main` 定「改红线」还是「换供应商」；②拿到材料路径后跑 `M004`；③评审 `M007` / `M008` / `M009` / `M010`，过则推进 `M009` Phase 3 衰减与语义召回评测（任务卡只差每问 flow 配置）；④补 `tools/eval/` + 真实语料，解除 D10 与语义评测的 `blocked`；⑤形象层可并行推进（不受①卡点影响）。
 
 ### L0-A 实测数（2026-12-06，`tools/probe/probe.mjs`）
 
@@ -88,10 +89,10 @@
 | 打开时数字人是待机还是上线 | v0.2 | 未决定 |
 | 多病共存时 `is_primary` 谁定 | v0.2 | 未决定（初版：患者说 + 首访确认） |
 | 家属同时知情的授权设计 | L4 之后 | 挂起 |
-| `M007` / `M008` / `M009` 三篇评审（harness 工具循环 / 工具规格 / 上下文与记忆） | v0.4 | 未决：过评审才开 `openspec/changes/agent-harness` 与 `context-memory` |
-| harness T1 能力矩阵（`strict` / `thinking` / `tool_choice` / `cached_tokens` / 多 call） | v0.4 | **开工前硬门**：不过就停在派发之前 |
+| `M007` / `M008` / `M009` 三篇评审（harness 工具循环 / 工具规格 / 上下文与记忆） | v0.4 | 未决：实现已落地（`agent-harness` / `app-mount` / `context-memory` / `memory-episodes` / `memory-relationship` / `evidence-ledger` 均归档），设计评审仍待 |
+| harness T1 能力矩阵（`strict` / `thinking` / `tool_choice` / `cached_tokens` / 多 call） | v0.4 | **已结清**：2026-12-16 实测 7/7（`docs/handoffs/2026-12-16-T1-能力矩阵.md`），`thinking` 必须显式关、`tool_choice` 只写 `auto` |
 | harness 预算校准（3 模型调用 / 3 工具 / S4 7s / 检索 250ms） | v0.4 | 未决：先拍死，第二步用真实分布回填 |
-| `P12` 长时记忆召回 / `P13` 证据台账是否并入 `M007` | v0.4 | 未决：v1 可先复用 `P7` / `P8` / `tool` 消息 |
-| 记忆保留期、交互偏好归属、`profile_items` / `facts` 是否合并为 `memory_items` | v0.4 | 未决：需合规与实现一起拍 |
+| `P12` 长时记忆召回 / `P13` 证据台账是否并入 `M007` | v0.4 | **已落地**：`P12` / `P13` 已在 `M007` §6.1 槽表登记并实现（2026-12-17），正式评审结论仍待 |
+| 记忆保留期、交互偏好归属、`profile_items` / `facts` 是否合并为 `memory_items` | v0.4 | 未决：需合规与实现一起拍（衰减 / TTL 因此暂不实现） |
 | v1 是否完全不开语义召回 | v0.4 | 未决：倾向不开；词面不足再开有门槛的 Phase 4 |
 | v0.2 的四处已被详细设计推翻或失效：§11「不上 embedding 服务」（M002 改云端）、§11「不上向量库」（保留但理由变）、§拒答闸门 层 3「30 条卡片暴力余弦 <5ms」（M003 改为两路检索 + 证据门槛）、§延迟预算「闸门 3 <20ms」（M003 拆成 20ms / 175ms） | v0.3 | **已结清**：v0.3 §关键判断四、§拒答闸门、§延迟预算、§技术方案 1/6.2/11 全部重写；另新增 `ADR 0001`「不建 FTS5」与 `ADR 0002`「云端 embedding + 探针」两条决策 |

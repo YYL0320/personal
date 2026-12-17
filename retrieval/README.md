@@ -116,7 +116,7 @@ const c = citer.check('r1');     // → verified / stale / broken
 
 ## 哪些是挂起的
 
-1. **`gates/` 未建立** → 验收 #7（无引用断言拦截）挂起。剂量/阈值/诊断结论类句子的断言拦截在会话层（闸门 4），不属本变更。
+1. **`gates/` 已建立**（`gates/selfcheck.mjs`，2026-12-17）→ 验收 #7 已可执行：剂量/阈值/诊断结论未绑引用 100% 拦，带 `verified` 引用放行；九条验收 9/9。
 2. **`floor` / `min_coverage` / `semantic_margin` 未校准** → `verdict_cap` 落 `limited`（只能到 `clue`，`answer` 需人工兜）。校准集（50 正例 / 200 负例）还没出。
 
 **无消费方**：`gap_log`（材料缺口）与 `oov_log`（词典缺口）目前只有写入、没有消费方。两者按 `condition` 聚合后每周看一次（§12.4），没人看就别记这么细。

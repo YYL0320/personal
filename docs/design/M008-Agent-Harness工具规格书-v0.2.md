@@ -129,6 +129,7 @@
 
 **能得到什么**
 - 成功：`verdict`（`answer` / `clue` / `none`）、`health`、`index_snapshot`、`results` ≤3 条（`result_id` / `title_path` / `tier` / `authority` / `quote` / `text` ≤240 字）、`partial`、`cached`。
+- 侧记：成功检索后把每条 `result_id` / `verdict` / `index_snapshot` 写入本会话 `evidence_ledger`（不写正文与分数），供后续回合 `P13` 使用；写台账失败不改信封（`evidence-ledger` / `M009` C6）。
 - **`partial:true` 时 `verdict` 不出 `none`**（最多 `clue`）：语义路未跑完不等于没资料，未查全不许说成查不到。
 - chitchat 短路返回 `skipped`（独立 code），与 `verdict:none` 分列，不参与"没资料"话术。
 - 失败：`timeout`（250ms；已有第一批则 `ok:true, partial:true`）、`unavailable`（`health=down`）、`invalid_args`、`internal`。

@@ -6,24 +6,21 @@
 // 不在这里做的事（步骤 0 的登记缺口）：闸门 1/2、开场白、30 分钟编排、真实 ASR/TTS。
 
 import { buildLegacyPack, renderLegacyMessages, summarizePack, buildV2Pack, renderV2Messages, compactToolMessages } from './prompt.mjs';
+import { getFlowState, advanceFlow } from './flow.mjs';
+import { gateAnswer } from '../gates/selfcheck.mjs';
 import { buildToolResultMessages } from './transport.mjs';
 import { createBudget } from './budget.mjs';
-
-// A9 只拦最硬的两类：自拟剂量、下诊断结论（规则内容在步骤 2 才进 config）
-const SELF_CHECK_RULES = [
-  { code: 'dose', re: /\d+\s*(mg|毫克|片|粒|毫升|ml)/i },
-  { code: 'diagnosis', re: /确诊为|肯定是|一定是|你就是[^，。]{0,6}病/ },
-];
+import { recallMemory, recallMemorySemantic, resolveRecall, resolveSemantic, updateRollingSummary, MEMORY_POLICY_VERSION } from './memory.mjs';
 
 export const FALLBACK_LINE = '这个问题我把握不大，建议您问一下给您看病的医生。';
 
-/** @returns {{blocked:boolean, code:string|null, text:string}} */
-export function a9Selfcheck(text, fallback = FALLBACK_LINE) {
-  const hit = SELF_CHECK_RULES.find((r) => r.re.test(text));
-  if (!hit) return { blocked: false, code: null, text };
+/** 闸门 4（`gates/selfcheck.mjs`）：剂量 / 阈值 / 诊断结论，带引用时可放行。 */
+export function a9Selfcheck(text, fallback = FALLBACK_LINE, citations = []) {
+  const gate = gateAnswer({ text, citations });
+  if (!gate.blocked) return { blocked: false, code: null, text, findings: [] };
   // 兜底话术可以按 config 分档（`dose` / `diagnosis`）；legacy 不传就还是那一句
-  const line = typeof fallback === 'string' ? fallback : (fallback?.[hit.code] ?? FALLBACK_LINE);
-  return { blocked: true, code: hit.code, text: line };
+  const line = typeof fallback === 'string' ? fallback : (fallback?.[gate.code] ?? FALLBACK_LINE);
+  return { blocked: true, code: gate.code, text: line, findings: gate.unsupported };
 }
 
 /** legacy 的 M1 输出协议：一行 JSON，`action` 只有 tool / speak。 */
@@ -313,6 +310,25 @@ const totalTokens = (calls) =>
  *          max_tokens_per_turn?:number, minutes?:number, now?:()=>number,
  *          trace_id?:string|null, registry_version?:string, log?:Function, tool_loop?:boolean}} opts
  */
+/**
+ * 语义路的默认 embedder：复用 kb 的智谱客户端（`ZHIPU_API_KEY` + `kb/embed/config.json`）。
+ * 拿不到 key 或模块加载失败就返回 null，调用方退回词面，不阻塞说话。
+ */
+async function defaultEmbedder() {
+  try {
+    const { resolveClient, loadConfig } = await import('../kb/embed/client.mjs');
+    const cfg = loadConfig();
+    const client = resolveClient();
+    return {
+      model: cfg.model,
+      dim: cfg.dim,
+      embed: ({ texts }) => client.embed({ texts, model: cfg.model, dim: cfg.dim }),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function runToolLoop(opts = {}) {
   const { store, transport, tools, session } = opts;
   if (!store || !transport || !tools || !session) throw new Error('runToolLoop 需要 store / transport / tools / session');
@@ -449,19 +465,85 @@ export async function runToolLoop(opts = {}) {
   const agenda = { next_agenda: sm?.next_agenda ?? sessionRow.next_agenda, pending: profile.filter((p) => p.needs_confirm) };
   const unlandedWrites = typeof store.listUnlandedWrites === 'function' ? store.listUnlandedWrites() : [];
 
-  const progressOf = (extra = {}) => ({
-    intent,
-    step: 'S4',
-    ask_no: opts.progress?.ask_no ?? 1,
-    slots_filled: opts.progress?.slots_filled ?? [],
-    window: windowName,
-    reading_candidate: opts.reading_candidate ?? opts.progress?.reading_candidate ?? null,
-    ungrounded: false,
-    unlanded_writes: unlandedWrites,
-    ...opts.progress,
-    budget: budget.snapshot(),
-    ...extra,
-  });
+  // ── C5 长期记忆召回（`M009` §5.4）：程序注入，失败不阻塞说话 ──────────
+  // P7 会渲染的画像片段不再进 P12：同一事实说两遍只是浪费 token。
+  const l0Profile = profile.filter((p) => p.layer === 'L0');
+  const restProfile = profile.filter((p) => p.layer !== 'L0').slice(0, 8);
+  const renderedProfileIds = [...l0Profile, ...restProfile].map((p) => p.id);
+  let memory = {
+    recalled: [],
+    dropped: [],
+    gate: { pass: false, reasons: [] },
+    snapshot: '',
+    took_ms: 0,
+    tokens: 0,
+    policy_version: MEMORY_POLICY_VERSION,
+  };
+  if (resolveRecall(opts.memory_recall)) {
+    try {
+      // 语义路默认关；`MEMORY_SEMANTIC=1` 时才准备 embedder，起不来就退回词面（记 note）
+      const wantSemantic = resolveSemantic(opts.memory_semantic);
+      let embedder = null;
+      if (wantSemantic) {
+        embedder = opts.memory_embedder ?? (await defaultEmbedder());
+        if (!embedder && !opts.memory_embedder) notes.push('memory_semantic_unavailable');
+      }
+      const recallOpts = {
+        store,
+        patient_id: sessionRow.patient_id,
+        text: patient_text,
+        intent,
+        agenda: agenda.next_agenda ?? null,
+        profile,
+        excludeIds: renderedProfileIds,
+        turn_no: turnNo,
+        now,
+      };
+      memory = wantSemantic ? await recallMemorySemantic({ ...recallOpts, embedder }) : recallMemory(recallOpts);
+      log('memory', {
+        gate: memory.gate,
+        recalled: memory.recalled.map((m) => m.id),
+        snapshot: memory.snapshot,
+        took_ms: memory.took_ms,
+        semantic: memory.semantic ?? null,
+      });
+    } catch (e) {
+      // 记忆坏了只少一层上下文，不能让她不说话（`M009` §6.6）
+      notes.push('memory_unavailable');
+      log('memory_error', { message: e?.message ?? String(e) });
+    }
+  }
+
+  // 任务卡（`M009` §4.3 / C1）：这一问问什么由病种配置给（`ask_sequence[ask_no-1]`），
+  // 推进由 `runtime/flow.mjs` 按证据算，模型不能改 `ask_no`。
+  const askSeq = config?.condition?.ask_sequence ?? [];
+  const flowState = askSeq.length ? getFlowState(store, session.id) : { ask_no: 1, done: false, filled: [] };
+  const progressOf = (extra = {}) => {
+    const askNo = opts.progress?.ask_no ?? flowState.ask_no ?? 1;
+    // `ask_sequence` 已对象化（`M009` §4.3）：缺哪个字段就不给哪个，渲染层整行不出现
+    const askItem = askSeq[askNo - 1] ?? null;
+    return {
+      intent,
+      step: 'S4',
+      ask_no: askNo,
+      ask_total: askSeq.length || null,
+      ask_done: opts.progress?.ask_done ?? Boolean(flowState.done),
+      current_question: opts.progress?.current_question ?? askItem?.question ?? null,
+      current_goal: opts.progress?.current_goal ?? askItem?.goal ?? null,
+      current_constraints: opts.progress?.current_constraints ?? askItem?.constraints ?? null,
+      current_allowed: opts.progress?.current_allowed ?? askItem?.allowed ?? null,
+      current_success: opts.progress?.current_success ?? askItem?.success ?? null,
+      stop_after: opts.progress?.stop_after ?? askItem?.stop_after ?? null,
+      slots_filled: opts.progress?.slots_filled ?? flowState.filled ?? [],
+      window: windowName,
+      reading_candidate: opts.reading_candidate ?? opts.progress?.reading_candidate ?? null,
+      ungrounded: false,
+      unlanded_writes: unlandedWrites,
+      ...opts.progress,
+      budget: budget.snapshot(),
+      ...extra,
+    };
+  };
 
   const visible = tools.visibleTools(windowName);
   // F24 降级：不认 `strict` 就不发这个字段，靠 ToolRunner 的本地校验兜
@@ -470,17 +552,30 @@ export async function runToolLoop(opts = {}) {
     : visible.map((t) => ({ type: t.type, function: { name: t.function.name, description: t.function.description, parameters: t.function.parameters } }));
   const allowedNames = requestTools.map((t) => t.function.name);
 
+  // P13 只放「当前回合之前」的台账（`evidence-ledger` design D2）：当轮结果在 tool 消息里
+  const evidenceLedger =
+    typeof store.listEvidence === 'function' ? store.listEvidence(sessionRow.id, { before_turn_no: turnNo, limit: 12 }) : [];
+
+  // P5 的摘要优先取会话记忆的滚动摘要（`M009` C4）；旧数据回退 `sessions.summary_text`
+  const rollingSummary =
+    store.getSessionMemory?.(sessionRow.id)?.rolling_summary ?? sessionRow.summary_text ?? null;
+
   const packInput = (extra = {}) => ({
     persona: config?.persona,
     guardrails,
     condition: config?.condition,
     session: sessionRow,
-    summary: sessionRow.summary_text,
+    summary: rollingSummary,
     turns: recent,
     profile,
     agenda,
     progress: progressOf(extra.progress ?? {}),
     tools: requestTools,
+    memory: memory.recalled,
+    memory_ids: memory.recalled.map((m) => m.id),
+    memory_snapshot_version: memory.snapshot || null,
+    memory_policy_version: memory.policy_version ?? null,
+    evidence: evidenceLedger,
     model: transport.model ?? null,
     registry_version: opts.registry_version ?? config?.version ?? null,
     compaction: extra.compaction ?? markers,
@@ -773,12 +868,41 @@ export async function runToolLoop(opts = {}) {
         model: transport.model ?? null,
         registry_version: opts.registry_version ?? config?.version ?? null,
         minutes,
+        // P5 当时用的摘要（滚动摘要会随后续轮次变化，回放按快照取）
+        summary: rollingSummary,
         // A7 组装时看到的画像快照：回合内写入的事实不该让回放 hash 漂移（D6）
         profile_ids: profile.map((p) => p.id),
+        memory: {
+          gate: memory.gate,
+          recalled_ids: memory.recalled.map((m) => m.id),
+          // 内容也要落：记忆会随后续写入变化，只存 id 的话回放会漂移（M009 §6.5）
+          items: memory.recalled,
+          dropped: memory.dropped,
+          snapshot: memory.snapshot || null,
+          policy_version: memory.policy_version ?? null,
+          tokens: memory.tokens,
+        },
       },
     });
   }
   store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+  // 滚动摘要：每 8 轮更新一次（`M009` C4）；失败不影响回合
+  if (turnNo % 8 === 0) {
+    try {
+      updateRollingSummary({ store, session_id: session.id, turn_no: turnNo });
+    } catch {
+      /* 摘要失败只影响 P5，不影响本回合 */
+    }
+  }
+
+  // 任务卡推进：只按已落库证据与 `stop_after` 算（`M009` §4.3 规则 2/3）；失败不影响回合
+  if (askSeq.length) {
+    try {
+      advanceFlow({ store, session_id: session.id, askSequence: askSeq, at: now() });
+    } catch {
+      /* 推进失败下回合重算，不回滚已提交回合 */
+    }
+  }
 
   const totalMs = now() - t0;
   return {

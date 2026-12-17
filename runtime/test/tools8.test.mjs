@@ -187,6 +187,32 @@ test('2.5 审计：一次调用一行，含 turn/seq/tool/args_hash/code/ms/wind
   }
 });
 
+test('2.4 search_knowledge：成功检索写证据台账（只 id/判决/快照），缓存不重复写', async () => {
+  const f = await fixture({
+    retrieve: async () => ({
+      verdict: 'clue',
+      health: 'ok',
+      index_snapshot: 'snap-1;cond:高血压',
+      results: [1, 2].map((i) => ({ result_id: `r${i}`, title_path: ['a'], tier: 'base', authority: 'internal', text: `t${i}` })),
+    }),
+  });
+  try {
+    const env = await f.runner.call({ name: 'search_knowledge', args: { query: '血压高' }, turn_id: f.turn.id });
+    assert.equal(env.ok, true);
+    const rows = f.store.listEvidence(f.session.id, { before_turn_no: 2 });
+    assert.deepEqual(rows.map((r) => r.result_id).sort(), ['r1', 'r2']);
+    assert.equal(rows[0].verdict, 'clue');
+    assert.equal(rows[0].index_snapshot, 'snap-1;cond:高血压');
+    assert.equal(rows[0].turn_no, 1);
+    assert.equal('text' in rows[0], false, '台账不许存正文');
+
+    await f.runner.call({ name: 'search_knowledge', args: { query: '血压高' }, turn_id: f.turn.id });
+    assert.equal(f.store.listEvidence(f.session.id, { before_turn_no: 2 }).length, 2, '缓存命中又写了一遍台账');
+  } finally {
+    f.done();
+  }
+});
+
 test('2.4 search_knowledge：partial 透传、寒暄走 skipped、两路 down 走 unavailable', async () => {
   const f = await fixture({
     retrieve: async (q) => {

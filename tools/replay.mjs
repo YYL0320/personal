@@ -56,17 +56,26 @@ export async function replayTurn({ h, config, store, turn_id }) {
   } else {
     const progress = dropped?.progress ?? { window: 'W_BASE' };
     const runner = createToolRunner({ store, session_id: session.id, patient_id: session.patient_id });
+    // P12 的召回内容按回合当时的清单回放：记忆后面会变，只按 id 重查会漂移（M009 §6.5）
+    const mem = dropped?.memory ?? null;
     pack = buildV2Pack({
       persona: config?.persona,
       guardrails: config?.guardrails,
       condition: config?.condition,
       session,
-      summary: session.summary_text,
+      // 有快照就用快照（哪怕是 null）；旧回合没有该字段才回退到当前摘要
+      summary: dropped && 'summary' in dropped ? dropped.summary : (sm?.rolling_summary ?? session.summary_text ?? null),
       turns,
       profile,
       agenda: { next_agenda: sm?.next_agenda, pending: profile.filter((p) => p.needs_confirm) },
       progress,
       tools: runner.visibleTools(progress.window ?? 'W_BASE'),
+      // P13 用与实时相同的口径重建：只取被回放回合之前的台账（不可变行，无需快照）
+      evidence: store.listEvidence(session.id, { before_turn_no: turn.turn_no, limit: 12 }),
+      memory: mem?.items ?? [],
+      memory_ids: mem?.recalled_ids ?? [],
+      memory_snapshot_version: mem?.snapshot ?? null,
+      memory_policy_version: mem?.policy_version ?? null,
       model: dropped?.model ?? null,
       registry_version: dropped?.registry_version ?? null,
       compaction: dropped?.compaction ?? [],

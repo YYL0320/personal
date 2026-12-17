@@ -468,6 +468,27 @@ test('F23 reasoning_content：不落库、不进下一轮消息，只留审计',
   }
 });
 
+test('C1 任务卡：当前问题取自 ask_sequence，缺配置就不渲染', async () => {
+  const f = fixture({ replies: [{ content: '好。' }] });
+  try {
+    const r = await runToolLoop(f.opts);
+    const tail = f.log[0].messages.filter((m) => m.role === 'system').at(-1).content;
+    assert.match(tail, /这一问：读数/, 'P11 没带当前问题');
+    assert.match(tail, /共 4 问/);
+    assert.match(tail, /目标：拿到最近一次血压读数/);
+    assert.match(tail, /放弃：追问 2 次不答/);
+    const manifest = db.one(f.h, 'SELECT dropped_json FROM context_manifest ORDER BY rowid DESC LIMIT 1');
+    const progress = JSON.parse(manifest.dropped_json).progress;
+    assert.equal(progress.current_question, '读数', '回放快照要带当前问题');
+    assert.equal(progress.current_goal, '拿到最近一次血压读数');
+    assert.equal(progress.stop_after, 2);
+    assert.equal(progress.ask_total, 4);
+    assert.equal(r.text, '好。');
+  } finally {
+    f.done();
+  }
+});
+
 test('F24 能力降级：不发 strict、记 capability_degraded，回合照常', async () => {
   const f = fixture({ replies: [{ content: '好。' }], options: { capabilities: { strict: false } } });
   try {

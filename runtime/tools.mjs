@@ -276,6 +276,22 @@ export function createToolRunner(deps = {}) {
         // 寒暄没检索：独立 code，不参与「没资料」话术
         return okEnv({ skipped: 'chitchat', verdict: 'none', health: ev.health ?? 'ok', results: [] }, { skipped: 'chitchat' });
       }
+      // 证据台账：只记 id / 判决 / 快照，不记正文与分数（`M009` §4.5 / P13）
+      if (ctx?.turn_id && typeof store.appendEvidence === 'function') {
+        for (const r of (ev.results ?? []).slice(0, 3)) {
+          try {
+            store.appendEvidence({
+              session_id,
+              turn_id: ctx.turn_id,
+              result_id: r.result_id,
+              verdict: ev.verdict ?? null,
+              index_snapshot: ev.index_snapshot ?? null,
+            });
+          } catch {
+            /* 台账写失败不影响检索结果 */
+          }
+        }
+      }
       const env = okEnv(
         {
           verdict: ev.verdict,

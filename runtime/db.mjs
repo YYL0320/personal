@@ -219,7 +219,106 @@ CREATE INDEX idx_evidence_session      ON evidence_ledger (session_id, at);
 CREATE INDEX idx_context_manifest_turn ON context_manifest (turn_id, at);
 `;
 
-export const MIGRATIONS = [{ version: 1, name: 'patient-store-v1', sql: SCHEMA_V1 }];
+// ---------------------------------------------------------------- 迁移 v2
+//
+// C3 的长期记忆四表（`M009` §7.1 / `context-memory`）。三条边界：
+//   1. 只新增表与索引；`session_memory` / `evidence_ledger` / `context_manifest` 一列不动；
+//   2. `profile_items` 仍是画像的唯一落点，`memory_items` 放画像之外的交互偏好 / 关系 / 未闭环；
+//   3. 取代链与软删除只靠 `status` / `valid_to` / `supersedes_id`，不物理删行。
+const SCHEMA_V2 = `
+CREATE TABLE memory_items (
+  id                TEXT PRIMARY KEY,
+  patient_id        TEXT NOT NULL REFERENCES patient (id),
+  kind              TEXT NOT NULL CHECK (kind IN
+                      ('safety','condition','lifestyle','interaction','relationship','open_loop')),
+  layer             TEXT,
+  key               TEXT NOT NULL,
+  value_text        TEXT,
+  value_json        TEXT,
+  confidence        REAL,
+  importance        REAL,
+  sensitivity       TEXT,
+  source_type       TEXT NOT NULL CHECK (source_type IN
+                      ('patient_said','inferred','document','system')),
+  source_session_id TEXT,
+  source_turn_id    TEXT,
+  valid_from        INTEGER NOT NULL,
+  valid_to          INTEGER,
+  supersedes_id     TEXT,
+  status            TEXT NOT NULL CHECK (status IN
+                      ('active','superseded','disputed','pending_confirm','deleted')),
+  needs_confirm     INTEGER NOT NULL DEFAULT 0,
+  last_used_at      INTEGER,
+  use_count         INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+-- 情节记忆：一次会话 / 一件重要事的时间线摘要，不存全文（M009 §4.7）。
+CREATE TABLE memory_events (
+  id              TEXT PRIMARY KEY,
+  patient_id      TEXT NOT NULL REFERENCES patient (id),
+  session_id      TEXT,
+  event_type      TEXT NOT NULL CHECK (event_type IN
+                    ('symptom','medication','reading','escalation','life_event','decision','preference')),
+  title           TEXT NOT NULL,
+  summary         TEXT,
+  details_json    TEXT,
+  occurred_at     INTEGER NOT NULL,
+  source_turn_ids TEXT,
+  importance      REAL,
+  sensitivity     TEXT,
+  decay_at        INTEGER,
+  created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE memory_links (
+  from_id    TEXT NOT NULL,
+  to_id      TEXT NOT NULL,
+  relation   TEXT NOT NULL CHECK (relation IN
+               ('supports','contradicts','supersedes','about','derived_from')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (from_id, to_id, relation)
+);
+
+-- 审计只记「谁动了哪些 id、为什么」，不记被删内容（M009 §5.6）。
+CREATE TABLE memory_audit (
+  id              TEXT PRIMARY KEY,
+  patient_id      TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  action          TEXT NOT NULL CHECK (action IN ('read','write','update','delete')),
+  memory_ids_json TEXT,
+  reason          TEXT,
+  context_hash    TEXT,
+  at              INTEGER NOT NULL
+);
+
+-- 同 (患者, kind, key) 只允许一条活着；旧值 superseded 后仍留在表里（M009 §5.3）
+CREATE UNIQUE INDEX idx_memory_active ON memory_items (patient_id, kind, key)
+                                     WHERE status IN ('active','pending_confirm');
+CREATE INDEX idx_memory_patient_kind ON memory_items (patient_id, status, kind);
+CREATE INDEX idx_memory_valid        ON memory_items (patient_id, valid_to);
+CREATE INDEX idx_memory_key          ON memory_items (patient_id, key);
+-- 巩固可能被重复调用（关闭 + 定时清扫），靠这条幂等
+CREATE UNIQUE INDEX idx_memory_events_idem ON memory_events (patient_id, session_id, event_type, title);
+CREATE INDEX idx_memory_events_patient_time ON memory_events (patient_id, occurred_at DESC);
+CREATE INDEX idx_memory_audit_patient ON memory_audit (patient_id, at);
+`;
+
+// ---------------------------------------------------------------- 迁移 v3
+//
+// 衰减（`M009` §5.6 / `memory-decay-merge`）：只给 `memory_items` 加一列，不动既有行。
+// `decay_at` 非空表示「已归档 / 到期不再召回」；软删除仍走 `status`，两者不混用。
+const SCHEMA_V3 = `
+ALTER TABLE memory_items ADD COLUMN decay_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_memory_decay ON memory_items (patient_id, decay_at);
+`;
+
+export const MIGRATIONS = [
+  { version: 1, name: 'patient-store-v1', sql: SCHEMA_V1 },
+  { version: 2, name: 'context-memory-v1', sql: SCHEMA_V2 },
+  { version: 3, name: 'memory-decay-v1', sql: SCHEMA_V3 },
+];
 
 const META_DDL = `
 CREATE TABLE IF NOT EXISTS schema_version (

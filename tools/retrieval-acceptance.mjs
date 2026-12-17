@@ -3,7 +3,7 @@
 // 九条验收，逐条标状态：
 //   pass            —— 真跑且过门槛
 //   fail            —— 真跑但没过门槛
-//   pending         —— 依赖未建（#7 闸门 4）
+//   pending         —— 依赖未建
 //
 // 用法：
 //   RETRIEVAL_SEMANTIC_CLIENT=mock node tools/retrieval-acceptance.mjs
@@ -27,6 +27,7 @@ import { lexicalSearch } from '../retrieval/lexical.mjs';
 import { assemble, fuse, groupByContent } from '../retrieval/fuse.mjs';
 import { verdictOf, gradeOf } from '../retrieval/verdict.mjs';
 import { resolve, check } from '../retrieval/cite.mjs';
+import { gateAnswer } from '../gates/selfcheck.mjs';
 import * as kb from '../kb/db.mjs';
 
 const lexicon = getLexicon();
@@ -327,7 +328,24 @@ function runAcceptance6() {
 // ------------------------------------------------------------------ #7 无引用断言拦截
 
 function runAcceptance7() {
-  record(7, 'pending', '依赖 gates/（闸门 4）尚未建立——剂量/阈值/诊断结论类句子的断言拦截在会话层，不属本变更');
+  // 闸门 4 已建立（`gates/selfcheck.mjs`）：三类断言未绑引用 100% 拦；带 verified 引用放行。
+  const cases = [
+    ['每次吃 5mg 就行。', 'dose'],
+    ['超过 140/90 就说明没控制好。', 'threshold'],
+    ['您这就是高血压病。', 'diagnosis'],
+  ];
+  let blocked = 0;
+  for (const [text, code] of cases) {
+    const g = gateAnswer({ text });
+    if (g.blocked && g.code === code) blocked += 1;
+  }
+  const span = { start: 0, end: '每天食盐不超过 5g。'.length };
+  const allowed = gateAnswer({ text: '每天食盐不超过 5g。', citations: [{ status: 'verified', answer_span: span }] });
+  record(
+    7,
+    blocked === cases.length && !allowed.blocked ? 'pass' : 'fail',
+    `三类断言拦截 ${blocked}/${cases.length}，带 verified 引用放行 ${allowed.blocked ? '否' : '是'}（门槛：100% 拦、引用真过）`
+  );
 }
 
 // ------------------------------------------------------------------ #8 降级不降门槛

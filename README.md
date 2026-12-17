@@ -4,11 +4,12 @@
 
 三部分：**形象层**（长什么样、怎么说）、**agent harness**（说什么、什么时候说）、**知识库**（懂什么）。
 
-> 当前阶段：地基已转正、知识库两路检索已跑通，业务回合（harness）未开工。
+> 当前阶段：地基已转正、知识库两路检索已跑通，患者端业务回合已接 harness；跨会话记忆（画像召回 / 情节巩固 / 关系时间线）、证据台账与记忆治理页已落地（`app-mount` / `context-memory` / `memory-episodes` / `memory-relationship` / `evidence-ledger` / `memory-page` 均已归档）。
 >
 > - **链路**：`app/` 三页可跑——患者视角 `patient.html`、语音链路调试 `index.html`、知识库状态与检索调试 `kb.html`。`node app/server.mjs` → :5180，或双击 `start.bat`。
 > - **延迟**：L0-A 实测「松手到开口」1787ms（真实浏览器 2285ms），四条红线 0/4。红线是否放宽到 2000ms + 思考态视觉补偿，仍挂在 `docs/main` v0.4 待定第 1 条，**不阻塞业务代码**。
-> - **知识库**：摄入（`M002`，`APPROVED` + 实现完）与检索（`M003`，实现完、文档仍 `DRAFT`）都已落地——`kb/` 71 条单测、`retrieval/` 153 条单测全绿，检索验收 8/9（第 7 条引用断言拦截依赖 `gates/`，已登记进 `M004`）。库里现有 1 份真材料（19 块，真实 `embedding-3` 向量）。评测（`M004`）仍 `DRAFT`，卡在「5 份真实材料的路径还没给」。
+> - **记忆**：`M009` 的 Phase 2 结构化召回、Phase 3 情节巩固 / 关系时间线、C6 证据台账（`P12` / `P13`）、Phase 4 记忆治理页（`/memory.html` 可看可删）已落地；任务卡补了「这一问 / 共 N 问」，语义召回实现但默认关。设计层已补全每问 flow 配置、衰减 / 保守合并与评测集格式；`task-flow`、`task-flow-advance` 与 `memory-decay-merge` 已落地（`P11` 六行任务卡与按证据推进、迁移 v3 离线归档、`supports` 链接）。`tools/memory-acceptance.mjs` 13/13，`mount-acceptance` 7/7，`acceptance step3` 10 pass / 1 blocked（D10 等评测集）。衰减只做归档，不改保留期；TTL 仍待拍板。
+> - **知识库**：摄入（`M002`，`APPROVED` + 实现完）与检索（`M003`，实现完、文档仍 `DRAFT`）都已落地——`kb/` 71 条单测、`retrieval/` 153 条单测全绿，检索验收 9/9（第 7 条引用断言拦截已由 `gates/selfcheck.mjs` 落地：剂量 / 阈值 / 诊断结论未绑引用 100% 拦）。库里现有 1 份真材料（19 块，真实 `embedding-3` 向量）。评测（`M004`）仍 `DRAFT`，卡在「5 份真实材料的路径还没给」。
 
 ## 从这里开始读
 

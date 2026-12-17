@@ -2,11 +2,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, copyFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { loadConfig, ConfigError, listConditions } from '../config.mjs';
+import { loadConfig, ConfigError, listConditions, DEFAULT_CONFIG_DIR } from '../config.mjs';
 import { buildV2Pack, renderV2Messages, compactToolMessages, V2_VERSION } from '../prompt.mjs';
 
 const T0 = 1_700_000_000_000;
@@ -41,6 +41,38 @@ const base = {
   registry_version: 'reg-1',
   now: T0 + 60_000,
 };
+
+test('3.1b config：ask_sequence 字符串视为只给 question，对象再校验', () => {
+  assert.deepEqual(
+    cfg.condition.ask_sequence.map((a) => a.id),
+    ['reading', 'medication', 'symptom', 'lifestyle']
+  );
+  assert.equal(cfg.condition.ask_sequence[0].question, '读数');
+  assert.equal(cfg.condition.ask_sequence[0].stop_after, 2);
+
+  const dir = mkdtempSync(join(tmpdir(), 'cfg-ask-'));
+  try {
+    mkdirSync(join(dir, 'conditions'));
+    copyFileSync(join(DEFAULT_CONFIG_DIR, 'persona.json'), join(dir, 'persona.json'));
+    copyFileSync(join(DEFAULT_CONFIG_DIR, 'guardrails.json'), join(dir, 'guardrails.json'));
+    const cond = JSON.parse(readFileSync(join(DEFAULT_CONFIG_DIR, 'conditions', 'hypertension.json'), 'utf8'));
+    const writeCond = (ask_sequence) =>
+      writeFileSync(join(dir, 'conditions', 'hypertension.json'), JSON.stringify({ ...cond, ask_sequence }));
+
+    writeCond(['读数', { question: '用药' }]);
+    const got = loadConfig({ dir });
+    assert.deepEqual(got.condition.ask_sequence.map((a) => a.question), ['读数', '用药']);
+    assert.equal(got.condition.ask_sequence[0].id, '1');
+
+    writeCond([{ question: '读数', stop_after: 0 }]);
+    assert.throws(() => loadConfig({ dir }), (e) => e instanceof ConfigError && /stop_after/.test(e.message));
+
+    writeCond([{ goal: '缺 question' }]);
+    assert.throws(() => loadConfig({ dir }), (e) => /question/.test(e.message));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('3.1 config 最小集：六个槽都有非空内容', () => {
   assert.ok(cfg.persona.name && cfg.persona.role);
@@ -110,6 +142,49 @@ test('3.3 P11：window 与 tools[] 相等、ungrounded 与未落库都进得去'
   assert.match(noTools.slots.find((s) => s.id === 'P11').content, /可用工具=无/);
 });
 
+test('3.3c 任务卡：目标/约束/允许动作/成功/放弃都渲染，超预算先裁允许动作', () => {
+  const full = buildV2Pack({
+    ...base,
+    progress: {
+      ...base.progress,
+      current_question: '读数',
+      current_goal: '拿到最近一次血压读数',
+      current_constraints: ['不报具体药量'],
+      current_allowed: ['record_reading'],
+      current_success: '读数已回读确认',
+      stop_after: 2,
+    },
+  });
+  const p11 = full.slots.find((s) => s.id === 'P11').content;
+  assert.match(p11, /目标：拿到最近一次血压读数/);
+  assert.match(p11, /约束：不报具体药量/);
+  assert.match(p11, /允许动作：record_reading/);
+  assert.match(p11, /成功：读数已回读确认/);
+  assert.match(p11, /放弃：追问 2 次不答/);
+
+  const longAllowed = Array.from({ length: 40 }, (_, i) => `tool_${i}`.padEnd(12, 'x'));
+  const tight = buildV2Pack({
+    ...base,
+    progress: { ...base.progress, current_question: '读数', current_constraints: ['不报药量'], current_allowed: longAllowed },
+  });
+  const tightP11 = tight.slots.find((s) => s.id === 'P11').content;
+  assert.doesNotMatch(tightP11, /允许动作/, '超预算先删允许动作');
+  assert.match(tightP11, /这一问：读数/, '这一问永远不裁');
+});
+
+test('3.3b 任务卡：P11 带当前问题与总问数，没有就不渲染', () => {
+  const withQ = buildV2Pack({
+    ...base,
+    progress: { ...base.progress, ask_no: 2, ask_total: 4, current_question: '用药' },
+  });
+  const p11 = withQ.slots.find((s) => s.id === 'P11').content;
+  assert.match(p11, /第 2 问（共 4 问）/);
+  assert.match(p11, /这一问：用药/);
+
+  const without = buildV2Pack({ ...base, progress: { ...base.progress, current_question: null } });
+  assert.doesNotMatch(without.slots.find((s) => s.id === 'P11').content, /这一问/);
+});
+
 test('3.4 压缩：超过 3 条工具消息压最旧正常结果，标记进 hash；错误信封不动', () => {
   const normal = (i) => ({
     role: 'tool',
@@ -156,4 +231,26 @@ test('3.5 C2：0 工具回合没有证据块，总 token 在 2.4k 内', () => {
   const messages = renderV2Messages(pack, { turns: base.turns, patient_text: '嗯' });
   assert.equal(messages.some((m) => m.role === 'tool'), false);
   assert.ok(pack.tokens <= 2400, `0 工具回合 token 超了：${pack.tokens}`);
+});
+
+test('P13 证据台账：只放之前回合的 id/判决/快照，去重、空则不渲染、进 hash', () => {
+  const evidence = [
+    { result_id: 'R1', verdict: 'clue', index_snapshot: 'snap1', turn_no: 1 },
+    { result_id: 'R2', verdict: 'none', index_snapshot: 'snap1', turn_no: 1 },
+    { result_id: 'R1', verdict: 'answer', index_snapshot: 'snap2', turn_no: 2 },
+  ];
+  const pack = buildV2Pack({ ...base, evidence });
+  const p13 = pack.slots.find((s) => s.id === 'P13');
+  assert.match(p13.content, /\[证据·数据\]/);
+  assert.match(p13.content, /R1 判决=answer/);
+  assert.equal(p13.content.includes('判决=clue'), false, '同 result_id 应只留最新判决');
+  assert.ok(p13.tokens <= 120, `P13 token 超了：${p13.tokens}`);
+  assert.equal(p13.content.includes('t1'), false, '不许把正文带进台账');
+
+  const messages = renderV2Messages(pack, { patient_text: '上次说的那篇' });
+  assert.match(messages.filter((m) => m.role === 'system').at(-1).content, /证据·数据/);
+
+  const without = buildV2Pack({ ...base });
+  assert.equal(without.slots.find((s) => s.id === 'P13').content, '');
+  assert.notEqual(pack.pack_hash, without.pack_hash, '台账变化必须改变 hash');
 });

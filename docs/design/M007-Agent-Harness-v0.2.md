@@ -7,7 +7,7 @@
 - 日期：2026-12-16
 - Supersedes：`M007-Agent-Harness-v0.1.md`（增量取代 `M005` §4.3–§4.8，§4.8 只增字段；§4.1 / §4.2 等其余章节继续有效，见 §2）
 - 上游依据：`docs/main/v0.4-数字人医生总方案.md` §3 对话层（harness）/ §拒答闸门 / §延迟预算 / §技术方案 2（流水线）；`M005-Agent运行时-v0.1.md` §3（功能归属与 KB 契约）/ §4（回合管线）/ §5（存储）
-- 下游：`M008-Agent-Harness工具规格书-v0.2.md`（8 个工具的四问规格 / 分组上限 / 结果分离）；`M009-上下文与记忆管理-v0.1.md`（每回合上下文的来源、写入、召回、巩固与遗忘；本文只保留槽位渲染与预算）；`M005` §4.3–§4.8 的取代标记（已办）；`openspec/changes/agent-harness`（已开）；`openspec/changes/patient-store`（先行，提供 `runtime/db.mjs` / `runtime/store.mjs`）；`openspec/changes/app-mount`（**待开**：步骤 3 验收后的接线变更单，把 `runHarnessTurn` 接进 `app/`、补 S5–S8 与开场白）；`M010-Agent-Harness评测-v0.1.md`（**评测集前置**：`tools/eval/` + 真实语料未就绪前，D10 恒 `blocked`）；`ADR 0004`（零依赖 transport）
+- 下游：`M008-Agent-Harness工具规格书-v0.2.md`（8 个工具的四问规格 / 分组上限 / 结果分离）；`M009-上下文与记忆管理-v0.1.md`（每回合上下文的来源、写入、召回、巩固与遗忘；本文只保留槽位渲染与预算）；`M005` §4.3–§4.8 的取代标记（已办）；`openspec/changes/archive/2026-12-16-agent-harness`（已归档）；`openspec/changes/archive/2026-12-16-patient-store`（已归档，提供 `runtime/db.mjs` / `runtime/store.mjs`）；`openspec/changes/archive/2026-12-17-app-mount`（已归档，`runHarnessTurn` 接进 `app/`）；`openspec/changes/archive/2026-12-17-evidence-ledger`（已归档，`P13` 证据台账）；`M010-Agent-Harness评测-v0.1.md`（**评测集前置**：`tools/eval/` + 真实语料未就绪前，D10 恒 `blocked`）；`ADR 0004`（零依赖 transport）
 
 ## 0. 这份文档管什么
 
@@ -495,12 +495,14 @@ flowchart TD
 | `P8` 未闭环 | 不变 | `next_agenda`、待确认药名/读数 | ≤120 |
 | ~~`P9` 证据包~~ | **删** | 证据只走 `role=tool` | — |
 | `P10` 时钟 | 不变 | 已进行 / 剩余分钟、时段 | ≤40 |
-| `P11` 进度与额度 | **新** | `intent` / 当前步 / 第几问 / 已填槽 / 剩余额度 / `window` / `reading_candidate` / `ungrounded` | ≤150 |
+| `P11` 进度与额度 | **新** | `intent` / 当前步 / 第几问（共 N 问） / 当前问题（`ask_sequence[ask_no-1]`） / 已填槽 / 剩余额度 / `window` / `reading_candidate` / `ungrounded`；每问 flow 配置落地后追加目标 / 约束 / 允许动作 / 成功 / 放弃（缺则整行不渲染，见 `M009` §4.3） | ≤220 |
+| `P12` 长时记忆 | **新**（2026-12-17 落地） | 画像之外的召回：情节 / 交互偏好 / 关系时间线 / 未闭环；`[记忆·数据]` 标注，空则不渲染 | ≤240 |
+| `P13` 证据台账 | **新**（2026-12-17 落地） | 之前回合的 `result_id` / 判决 / `index_snapshot`；`[证据·数据]`，同 id 只留最新，空则不渲染 | ≤120 |
 | `tools` 数组（请求字段） | **新** | 只含当前窗口内的工具，`strict:true` | ≤800 |
 
-合计约 2.7k，比 `M005` 的 3.0k 略低。**槽序按缓存友好排列**：`P1 → P2 → P3 → tools → 会话级（P5/P7/P8）→ 回合级（P6/P10/P11）`；时间戳只放在 `P10`，不进前缀。
+合计约 3.0k（含 `P12`/`P13`，以及 `P11` 预留到 220 的任务卡空间），与 `M005` 的 3.0k 持平。**槽序按缓存友好排列**：`P1 → P2 → P3 → tools → 会话级（P5/P7/P8）→ 回合级（P6/P10/P11/P12/P13）`；时间戳只放在 `P10`，不进前缀。
 
-> `M009` 对这张槽表提出两项扩展：`P12` 长时记忆召回（画像之外的情节 / 交互偏好 / 关系记忆）与 `P13` 证据台账（只放 `result_id` / 标题 / 判决 / `index_snapshot`，不放全文）。评审通过后并入本文（DRAFT 阶段原地改；若届时已冻结则 +0.1）；v1 可以先复用 `P7` / `P8` 与 `tool` 消息，不阻塞实现。
+> `M009` 提出的两项扩展已落地并回写本表：`P12` 长时记忆召回（画像之外的情节 / 交互偏好 / 关系记忆，`openspec/changes/archive/2026-12-17-context-memory` + `memory-episodes` + `memory-relationship`）与 `P13` 证据台账（只放 `result_id` / 判决 / `index_snapshot`，`openspec/changes/archive/2026-12-17-evidence-ledger`）。两项都由程序注入、空则不渲染，模型不主动翻库（`M009` D12）。
 
 **裁剪顺序**：最旧工具结果 → `P7` 非相关 L2 → `P6` 最旧轮次 → `P5`；裁剪写进 `pack_hash`。
 

@@ -70,6 +70,45 @@ export function listConditions(dir = DEFAULT_CONFIG_DIR) {
     .map((f) => f.replace(/\.json$/, ''));
 }
 
+/**
+ * `ask_sequence` 对象化（`M009` §4.3）：字符串视为只给 `question` 的简写。
+ * 只有 `question` 必填；其余字段缺失就不渲染。类型不对直接 `ConfigError`，不带空槽启动。
+ */
+function normalizeAskSequence(raw, rel) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) throw new ConfigError(`config 字段类型不对：${rel} → ask_sequence 必须是数组`);
+  const list = (v, field, i) => {
+    if (v == null) return undefined;
+    if (!Array.isArray(v)) throw new ConfigError(`config 字段类型不对：${rel} → ask_sequence[${i}].${field} 必须是数组`);
+    return v.map((x) => String(x).trim()).filter(Boolean);
+  };
+  return raw.map((item, i) => {
+    if (typeof item === 'string') {
+      const question = item.trim();
+      if (!question) throw new ConfigError(`config 缺字段：${rel} → ask_sequence[${i}]`);
+      return { id: String(i + 1), question };
+    }
+    if (!item || typeof item !== 'object') {
+      throw new ConfigError(`config 字段类型不对：${rel} → ask_sequence[${i}] 必须是字符串或对象`);
+    }
+    const question = String(item.question ?? '').trim();
+    if (!question) throw new ConfigError(`config 缺字段：${rel} → ask_sequence[${i}].question`);
+    const stop = item.stop_after;
+    if (stop != null && (!Number.isInteger(stop) || stop <= 0)) {
+      throw new ConfigError(`config 字段类型不对：${rel} → ask_sequence[${i}].stop_after 必须是正整数`);
+    }
+    return {
+      id: String(item.id ?? i + 1),
+      question,
+      goal: item.goal == null ? undefined : String(item.goal),
+      constraints: list(item.constraints, 'constraints', i),
+      allowed: list(item.allowed, 'allowed', i),
+      success: item.success == null ? undefined : String(item.success),
+      stop_after: stop ?? undefined,
+    };
+  });
+}
+
 function loadCondition(dir, code) {
   const codes = listConditions(dir);
   let target = code;
@@ -83,7 +122,12 @@ function loadCondition(dir, code) {
   const rel = join('conditions', `${target}.json`);
   const got = readJson(dir, rel);
   need(got.raw, ['code', 'display', 'cadence', 'thresholds'], rel);
-  return { ...got.raw, version: got.version, file: rel };
+  return {
+    ...got.raw,
+    ask_sequence: normalizeAskSequence(got.raw.ask_sequence, rel),
+    version: got.version,
+    file: rel,
+  };
 }
 
 /**

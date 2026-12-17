@@ -1,5 +1,5 @@
 // 数字人医生 · 患者端（瘦身版）
-// 链路与 app.js 一致：按住说话 → WAV(24k mono) → /api/asr → /api/chat(SSE) → 分句 → /api/tts(SSE pcm) → 采样精确排队播放 → 口型
+// 链路：按住说话 → WAV(24k mono) → /api/asr → /api/session/turn（harness 回合）→ 分句 → /api/tts(SSE pcm) → 采样精确排队播放 → 口型
 // 只去掉界面上的调试件：HUD、形象切换器、暂停键、空格快捷键、控制台句柄。
 // 形象用 ?a=<id> 指定，默认 02 号 AvatarSample A（models.json 里最像医生的那个）。
 
@@ -22,7 +22,11 @@ const AVATARS = [
 ];
 const DEFAULT_AVATAR = 'a';
 
-const SYSTEM = '你是一位社区医生，正在做高血压随访。规矩：每次最多两句，句子短，像面对面说话；不用敬语堆砌，不用列表，不给具体药量，不劝人自行停药。语气温和但不甜腻。先回应患者说的，再问一个最关键的问题。';
+// 回合走服务端会话接口（app-mount）：`/api/session/open` 开/续会话，`/api/session/turn` 跑 harness 回合。
+// 刷新页面不丢上下文：30 分钟内重开复用同一 session，最近 6 轮从 patient-store 里取。
+
+const DEFAULT_GREETING = '您好，我是您的社区医生。这几天血压量了吗？';
+const PATIENT_ID = 'p_default'; // 演示账户：真实身份接入前固定一个
 
 // ---------- DOM ----------
 const $ = (s) => document.querySelector(s);
@@ -36,7 +40,7 @@ const el = {
 // ---------- 状态 ----------
 const S = {
   mode: 'idle',            // idle | listening | thinking | speaking
-  messages: [],            // 对话历史
+  sessionId: null,         // 服务端 30 分钟会话单元
   busy: false,
   ac: null,
   speaking: false,
@@ -257,7 +261,7 @@ function resampleToWav(arrayBuffer, audioCtx) {
   });
 }
 
-// ---------- SSE 解析 ----------
+// ---------- SSE 解析（TTS 流）----------
 async function* sseLines(res) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -276,6 +280,15 @@ async function* sseLines(res) {
       try { yield JSON.parse(p); } catch {}
     }
   }
+}
+
+// ---------- 分句 ----------
+// 回合接口一次给全文本（v1 非流式），按句末标点切开逐句送 TTS；没有标点的长句整句送。
+function splitSentences(text) {
+  return String(text)
+    .split(/(?<=[。！？!?；;\n])/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 // ---------- 说话 ----------
@@ -330,6 +343,18 @@ async function speakOne(text) {
   lp.endAudio(sent.sentenceId);
 }
 
+// ---------- 回合请求 ----------
+async function postTurn(text) {
+  const res = await fetch('/api/session/turn', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: S.sessionId, text }),
+    signal: S.abort?.signal,
+  });
+  const j = await res.json().catch(() => ({}));
+  return { res, j };
+}
+
 // ---------- 一轮对话 ----------
 async function turn(userText, audioWav) {
   if (S.busy) return;
@@ -361,54 +386,37 @@ async function turn(userText, audioWav) {
     }
     setSaid(transcript);
 
-    S.messages.push({ role: 'user', content: transcript });
     setMode('thinking', '她在想…');
+    if (!S.sessionId) await openSession();
+    if (!S.sessionId) throw new Error('会话没打开');
 
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        messages: [{ role: 'system', content: SYSTEM }, ...S.messages.slice(-8)],
-        maxTokens: 100,
-      }),
-      signal: S.abort.signal,
-    });
-    if (!res.ok) throw new Error((await res.text()).slice(0, 200));
-
-    let reply = '';
-    let buf = '';
-    const emit = (s) => {
-      const t = s.trim();
-      if (t) enqueueSpeak(t);
-    };
-
-    for await (const j of sseLines(res)) {
-      const d = j?.choices?.[0]?.delta?.content;
-      if (!d) continue;
-      reply += d;
-      setLine(reply);
-
-      buf += d;
-      // 先按句末标点切
-      let m;
-      while ((m = buf.match(/^[\s\S]*?[。！？!?；;\n]+/))) {
-        emit(m[0]);
-        buf = buf.slice(m[0].length);
-      }
-      // 太长还没句号，就在逗号处切，别让第一句等太久
-      if (buf.length >= 26) {
-        const i = Math.max(buf.lastIndexOf('，'), buf.lastIndexOf(','));
-        if (i >= 8) { emit(buf.slice(0, i + 1)); buf = buf.slice(i + 1); }
-      }
+    let { res, j } = await postTurn(transcript);
+    if (!res.ok && (j.code === 'session_closed' || j.code === 'session_missing')) {
+      // 30 分钟到点或会话被回收：开一个新单元，把这句话交给新一轮
+      S.sessionId = null;
+      if (await openSession()) ({ res, j } = await postTurn(transcript));
     }
-    if (buf.trim()) emit(buf);
-    if (reply.trim()) S.messages.push({ role: 'assistant', content: reply });
-    else setMode('idle');
+    if (!res.ok) throw new Error(j.error || '回合没跑完');
+    if (j.aborted) {
+      S.busy = false;
+      return;
+    }
+
+    const reply = String(j.text ?? '').trim();
+    if (!reply) throw new Error('她这次没说出话');
+    setLine(reply);
+    for (const sentence of splitSentences(reply)) enqueueSpeak(sentence);
+
+    if (j.ended) el.hint.textContent = '今天先聊到这儿';
+    else if (j.closing) el.hint.textContent = '快结束了，还有什么想说的吗';
 
     S.busy = false;
     await ttsChain;
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.name === 'AbortError') {
+      S.busy = false;
+      return;
+    }
     setLine('出了点问题：' + e.message, true);
     setMode('idle');
     S.busy = false;
@@ -573,24 +581,37 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
+// ---------- 会话 ----------
+// 打开或续接服务端 30 分钟会话单元：刷新/重开页面在 30 分钟内是同一 session，
+// 最近 6 轮由 patient-store 提供，模型才不会「上次」「记得」地编。
+async function openSession() {
+  try {
+    const r = await fetch('/api/session/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patient_id: PATIENT_ID }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.session_id) throw new Error(j.error || '会话没能打开');
+    S.sessionId = j.session_id;
+    setLine(j.opener || DEFAULT_GREETING);
+    return j;
+  } catch (e) {
+    setLine('会话没能打开：' + e.message, true);
+    return null;
+  }
+}
+
 // ---------- 启动 ----------
 const wanted = new URLSearchParams(location.search).get('a');
 setMode('idle');
 loadAvatar(AVATARS.some((a) => a.id === wanted) ? wanted : DEFAULT_AVATAR)
-  .then(() => {
+  .then(async () => {
     setMode('idle');
-    setLine('您好，我是您的社区医生。这几天血压量了吗？');
+    await openSession();
   })
   .catch((e) => {
     el.bootText.textContent = '加载失败：' + e.message;
     setLine('形象没能加载出来：' + e.message, true);
   });
 requestAnimationFrame(tick);
-
-// 预热：第一次请求往往要多花几百毫秒，先空跑一次让链路热起来
-setTimeout(() => {
-  fetch('/api/chat', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages: [{ role: 'user', content: '嗯' }], maxTokens: 4 }),
-  }).catch(() => {});
-}, 1200);

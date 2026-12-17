@@ -136,3 +136,122 @@
 #### Scenario: 默认不暴露到局域网
 - **WHEN** 未设置 `HOST` 启动服务
 - **THEN** 监听地址 MUST 为 `127.0.0.1`
+
+### Requirement: 生产路径接入 harness 回合
+
+`app/` 的患者端回合 SHALL 调用 `runHarnessTurn`，MUST NOT 再把患者原话直接转发给上游 `/chat/completions`；`HARNESS_TOOL_LOOP=off` 时 MUST 仍能回退到 legacy 路径完成一个回合。
+
+#### Scenario: 患者回合走 harness
+- **WHEN** 患者在 `patient.html` 发起一轮发言
+- **THEN** 服务端以 `runHarnessTurn` 执行该回合，`turns.prompt_version` 为 v2 版本串
+
+#### Scenario: 回滚开关
+- **WHEN** 设置 `HARNESS_TOOL_LOOP=off` 并重启服务
+- **THEN** 同一患者回合走 legacy 预取路径且仍能返回文本
+
+### Requirement: PromptPack v2 的长时记忆槽
+
+`PromptPack v2` SHALL 增加 `P12 长时记忆` 槽，渲染在尾部 system 块（`P10` / `P11` 之后、当前患者原话之前）；召回为空时 MUST NOT 渲染该槽。`pack_hash` MUST 覆盖召回条目 id 与 `memory_snapshot_version`，使「记忆变了」与「前缀变了」可区分。
+
+#### Scenario: 有召回
+- **WHEN** 本回合召回 2 条记忆
+- **THEN** 请求的尾部 system 块包含 `[记忆·数据]` 与这两条，`turns.pack_hash` 随条目变化
+
+#### Scenario: 无召回
+- **WHEN** 本回合召回为空
+- **THEN** 请求里没有 `P12` 文本，`P10` / `P11` 与之前一致
+
+### Requirement: 回合内召回不阻塞
+
+`runHarnessTurn` SHALL 在组装前完成召回；召回异常 MUST 被捕获为 `memory_unavailable` 并继续回合，MUST NOT 向上抛出。
+
+#### Scenario: 召回异常
+- **WHEN** 召回过程抛错
+- **THEN** 回合正常返回文本，返回的 `notes` 含 `memory_unavailable`
+
+### Requirement: 跨轮证据台账
+
+系统 SHALL 在检索工具成功返回结果时，把每条结果的 `result_id`、判决与索引快照写入本会话的证据台账，MUST NOT 写入正文或分数。后续回合的上下文 MUST 以独立槽位（`P13`）注入当前回合之前的台账，MUST 带 `[证据·数据]` 标注与「没有正文不要复述」的约束，条目 MUST 不超过 6 条且同一 `result_id` 只留最新一条；台账为空时 MUST NOT 渲染该槽。台账行不可变，回放 MUST 能按「回合号 < 当前回合」重建并得到相同 `pack_hash`。
+
+#### Scenario: 检索后下一轮还能点名
+- **WHEN** 某回合检索到 `result_id=R3`（判决 `clue`）并结束，下一回合模型收到上下文
+- **THEN** `P13` 包含 `R3` 与 `clue`，且不包含该结果的正文
+
+#### Scenario: 没有台账不渲染
+- **WHEN** 本会话此前没有任何检索
+- **THEN** `P13` 内容为空，提示词里不出现「上次那篇」之类的诱导
+
+#### Scenario: 回放一致
+- **WHEN** 回放一个发生过检索的回合
+- **THEN** 重算的 `pack_hash` 与当时一致
+
+### Requirement: 任务卡的当前问题
+
+系统 SHALL 在每回合的 `P11` 中给出「当前问题」与「总问数」，取值 MUST 来自病种配置的 `ask_sequence`（`ask_sequence[ask_no-1]` 与序列长度），调用方显式指定时以调用方为准。配置缺失或 `ask_no` 超出序列时 MUST NOT 渲染当前问题，MUST NOT 由模型或渲染层编造目标、成功条件或停止条件。该字段 MUST 进入 `context_manifest` 的进度快照，回放 MUST 重建出相同内容与 `pack_hash`。
+
+#### Scenario: 第一问
+
+- **WHEN** 病种配置的 `ask_sequence` 为 `["读数","用药","症状","生活"]`，本回合 `ask_no=1`
+- **THEN** `P11` 同时出现「第 1 问（共 4 问）」与「这一问：读数」
+
+#### Scenario: 超出序列
+
+- **WHEN** `ask_no` 大于 `ask_sequence` 长度
+- **THEN** `P11` 只出现「第 N 问」，不出现「这一问」，也不循环回第一问
+
+#### Scenario: 回放
+
+- **WHEN** 回放一个带任务卡的回合
+- **THEN** 重算的 `pack_hash` 与当时一致，`P11` 的当前问题相同
+
+### Requirement: 任务卡字段来自每问配置
+
+系统 SHALL 从病种配置的 `ask_sequence` 读取当前问的任务卡字段并写入 `P11`：`question`（必填）、`goal`、`constraints`、`allowed`、`success`、`stop_after`。字符串写法 MUST 视为只给 `question` 的简写。缺字段时对应行 MUST NOT 渲染，MUST NOT 由渲染层补默认文案。`stop_after` 若存在 MUST 是正整数，否则加载配置时 MUST 抛 `ConfigError`。字段 MUST 进入 `context_manifest` 的进度快照，回放 MUST 重建出相同内容与 `pack_hash`。
+
+#### Scenario: 完整任务卡
+
+- **WHEN** 当前问配置了 `question` / `goal` / `constraints` / `allowed` / `success` / `stop_after`
+- **THEN** `P11` 依次出现「这一问 / 目标 / 约束 / 允许动作 / 成功 / 放弃」六行
+
+#### Scenario: 旧字符串配置
+
+- **WHEN** `ask_sequence` 里是 `["读数","用药"]`
+- **THEN** 配置加载为两条只含 `question` 的问，`P11` 只渲染「这一问」，不出现目标 / 成功等行
+
+#### Scenario: 非法配置
+
+- **WHEN** `stop_after` 为 0 或 `question` 为空
+- **THEN** 启动时抛 `ConfigError`，不带空槽运行
+
+### Requirement: 任务卡超预算裁剪
+
+`P11` 内容超过 220 token 时，系统 SHALL 先移除「允许动作」行，仍超再移除「约束」行；「这一问」「ungrounded」「未落库」MUST NOT 被裁剪。裁剪 MUST 只发生在渲染时，进度快照保持完整。
+
+#### Scenario: 允许动作过长
+
+- **WHEN** `allowed` 很长导致 `P11` 超过 220 token
+- **THEN** 渲染结果不含「允许动作」，但保留「这一问」与「约束」
+
+### Requirement: 任务卡按证据推进
+
+系统 SHALL 在每回合提交后按已落库证据推进 `ask_no`：读数问以本会话已确认读数为满足，用药 / 症状 / 生活问以本会话 `facts` 的对应 `kind` 为满足。证据满足时 MUST 前进一问并清除该问的缺失计数；未满足时 MUST 累加缺失计数，达到 `stop_after`（缺省 2）时 MUST 记录 `missing_mark` 并前进一问。全部问完成后 MUST 置 `done`，MUST NOT 循环回第一问。模型 MUST NOT 能修改 `ask_no`。推进状态 MUST 存放在 `session_memory` 的 `flow_state`，MUST NOT 写入 `facts`。
+
+#### Scenario: 读数确认
+
+- **WHEN** 本会话落了一条已确认读数
+- **THEN** 下一回合的 `ask_no` 为 2，`slots_filled` 含读数问的 `id`
+
+#### Scenario: 追问到上限
+
+- **WHEN** 读数问连续两个回合没有拿到已确认读数
+- **THEN** 记录一条 `missing_mark`（`ask_id` / `question` / `at`），`ask_no` 前进到 2
+
+#### Scenario: 问完收尾
+
+- **WHEN** 四问都已满足或都已记 `missing`
+- **THEN** `flow_state.done=true`，`P11` 出现收尾提示，`ask_no` 停在最后一问
+
+#### Scenario: 没有证据不跳问
+
+- **WHEN** 一个回合既没有读数也没有对应 `facts`
+- **THEN** `ask_no` 不变，只累加该问的缺失计数
