@@ -14,6 +14,7 @@ import { createToolRunner } from '../runtime/tools.mjs';
 import { createKnowledgeRetriever } from '../runtime/retrieval.mjs';
 import { runHarnessTurn } from '../runtime/loop.mjs';
 import { consolidateSession } from '../runtime/memory.mjs';
+import { createOutbox, registerPostTurnHandlers } from '../runtime/outbox.mjs';
 import { one } from '../runtime/db.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -35,6 +36,12 @@ export function createMount(opts = {}) {
 
   // 35 分钟硬断的残留：启动时先清扫，不假装还能续（`M005` S8）
   store.expireStaleSessions(now());
+
+  // 回合后写入队列（`M011` §6.10.5）：一个进程一份，跨回合复用；handler 幂等
+  const outbox = createOutbox({ store, now, log });
+  registerPostTurnHandlers(outbox, { store, now, log });
+  // 上次进程退出时残留的 pending 条目：捡回来，等下一次 flush 落库
+  outbox.recover();
 
   let retriever = null;
   /** 检索器与其池只建一次：倒排按池缓存，每回合新建池等于把 20ms 预算烧掉。 */
@@ -154,6 +161,7 @@ export function createMount(opts = {}) {
         now,
         is_active,
         log,
+        outbox,
       });
     } catch (e) {
       log('mount_error', { message: e?.message ?? String(e) });
@@ -173,6 +181,8 @@ export function createMount(opts = {}) {
       text: out.text ?? '',
       error_code: out.error_code ?? null,
       turn_no: out.turn?.turn_no ?? null,
+      // 温度档位（`M009` §5.9）：前端每句 TTS 都带同一档，同一回合不漂移
+      warmth_tier: out.warmth_tier ?? null,
       aborted: Boolean(out.aborted),
       pending: Boolean(out.pending),
       ended,
@@ -185,14 +195,39 @@ export function createMount(opts = {}) {
       timings: out.timings ?? null,
       budget: out.budget ?? null,
       notes: out.notes ?? [],
+      // 编排记录（`M011` §6.10）：路由 / 取数耗时 / 素材池 / outbox 统计
+      orchestration: out.orchestration ?? null,
     };
   }
 
   function closeSession({ session_id, reason = 'user_closed' } = {}) {
     if (!session_id) return { ok: false, code: 'invalid_args' };
+    // 关会话前把待写条目落完，再做记忆巩固（顺序敏感：巩固读的是已落库证据）
+    outbox.flush();
     consolidate(session_id);
     return store.closeSession({ session_id, reason });
   }
 
-  return { store, config, transport, openForPatient, runTurn, closeSession, close: () => store.close?.() };
+  /**
+   * 打断取消（`M011` §6.10.4）：只丢该回合尚未提交的 outbox 条目，已落库的保持幂等。
+   */
+  function cancelTurn({ session_id, turn_no = null } = {}) {
+    if (!session_id) return { ok: false, code: 'invalid_args', status: 400 };
+    const dropped = outbox.cancelTurn({ session_id, turn_no });
+    log('cancel_turn', { session_id, turn_no, dropped });
+    return { ok: true, dropped };
+  }
+
+  return {
+    store,
+    config,
+    transport,
+    outbox,
+    openForPatient,
+    runTurn,
+    closeSession,
+    cancelTurn,
+    flushOutbox: () => outbox.flush(),
+    close: () => store.close?.(),
+  };
 }

@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { builtinPersona, lintPersona, parsePersonaSet, snapshotPersona } from './persona.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CONFIG_DIR = join(HERE, '..', 'config');
@@ -48,10 +49,47 @@ const need = (obj, fields, rel) => {
   }
 };
 
-function loadPersona(dir) {
-  const got = readJson(dir, 'persona.json');
-  need(got.raw, ['name', 'role', 'address', 'style'], 'persona.json');
-  return { ...got.raw, version: got.version };
+/**
+ * 人设是唯一允许降级的配置块（`M011` §6.6）：
+ *   目录优先 → `persona.json` 回退 → 内置最小人设。
+ * `guardrails` / `condition` 不在此列，缺了仍启动即报错。
+ */
+function loadPersona(dir, opts = {}) {
+  const setDir = join(dir, 'persona');
+  if (existsSync(join(setDir, '00-meta.json'))) {
+    try {
+      const persona = parsePersonaSet(setDir);
+      const lint = lintPersona(persona);
+      persona.lint = lint;
+      if (lint.errors.length) {
+        return { ...builtinPersona(), degraded: ['persona_lint_failed'], lint };
+      }
+      if (opts.snapshot !== false) {
+        try {
+          persona.snapshot = snapshotPersona(persona, { rootDir: opts.versions_dir });
+        } catch (e) {
+          persona.snapshot = { error: e?.message ?? String(e) };
+        }
+      }
+      if (persona.missing.length) persona.degraded = ['persona_fragment_missing'];
+      return persona;
+    } catch (e) {
+      // 元数据坏 / 片段全空：回退内置最小人设，不让进程起不来（记原因）
+      return { ...builtinPersona(), degraded: ['persona_meta_invalid'], error: e?.message ?? String(e) };
+    }
+  }
+
+  if (existsSync(join(dir, 'persona.json'))) {
+    try {
+      const got = readJson(dir, 'persona.json');
+      need(got.raw, ['name', 'role', 'address', 'style'], 'persona.json');
+      return { ...got.raw, kind: 'legacy', canonical: got.raw, version: got.version };
+    } catch {
+      return { ...builtinPersona(), degraded: ['persona_invalid'] };
+    }
+  }
+
+  return { ...builtinPersona(), degraded: ['persona_missing'] };
 }
 
 function loadGuardrails(dir) {
@@ -130,22 +168,80 @@ function loadCondition(dir, code) {
   };
 }
 
+// 状态配置（`M011` §6.9 / `affect-state`）：与人设同口径——坏了回内置两维并记原因，
+// 不让进程起不来（状态缺失只影响 P14 与温度上限，不影响临床槽）。
+const AFFECT_DEFAULT = Object.freeze({
+  drift_hours: 2,
+  dimensions: Object.freeze([
+    { id: 'comfort', label: '舒服度', min: -1, max: 1, step: 0.1, neutral: 0.2, baseline: 0.2 },
+    { id: 'energy', label: '精力', min: 0, max: 1, step: 0.1, neutral: 0.5, baseline: 0.8 },
+  ]),
+  emotion_delta: Object.freeze({}),
+});
+
+function validateAffect(raw, rel = 'affect.json') {
+  const dims = raw?.dimensions;
+  if (!Array.isArray(dims) || !dims.length) throw new ConfigError(`config 缺字段：${rel} → dimensions`);
+  const ids = new Set();
+  for (const d of dims) {
+    need(d, ['id'], rel);
+    if (ids.has(d.id)) throw new ConfigError(`config 维度重复：${rel} → ${d.id}`);
+    ids.add(d.id);
+    for (const k of ['min', 'max', 'step', 'neutral', 'baseline']) {
+      if (!Number.isFinite(Number(d[k]))) throw new ConfigError(`config 维度数值非法：${rel} → ${d.id}.${k}`);
+    }
+    if (d.min >= d.max) throw new ConfigError(`config 维度范围非法：${rel} → ${d.id}`);
+    if (!(Number(d.step) > 0 && Number(d.step) <= 1)) throw new ConfigError(`config 维度步长非法：${rel} → ${d.id}`);
+    for (const k of ['neutral', 'baseline']) {
+      if (Number(d[k]) < d.min || Number(d[k]) > d.max) {
+        throw new ConfigError(`config 维度取值越界：${rel} → ${d.id}.${k}`);
+      }
+    }
+  }
+  const drift = Number(raw.drift_hours ?? 2);
+  if (!(drift > 0)) throw new ConfigError(`config 回落小时数非法：${rel} → drift_hours`);
+  return {
+    drift_hours: drift,
+    dimensions: dims.map((d) => ({
+      id: d.id,
+      label: d.label ?? d.id,
+      min: Number(d.min),
+      max: Number(d.max),
+      step: Number(d.step),
+      neutral: Number(d.neutral),
+      baseline: Number(d.baseline),
+    })),
+    emotion_delta: raw.emotion_delta ?? {},
+  };
+}
+
+function loadAffect(dir) {
+  const got = readJson(dir, 'affect.json', { required: false });
+  if (!got) return { ...AFFECT_DEFAULT, version: 'affect-default', degraded: ['affect_missing'] };
+  try {
+    return { ...validateAffect(got.raw), version: got.version };
+  } catch (e) {
+    return { ...AFFECT_DEFAULT, version: 'affect-default', degraded: ['affect_invalid'], error: e?.message ?? String(e) };
+  }
+}
+
 /**
- * 一次读完。缺东西直接抛 `ConfigError`。
- * @param {{dir?:string, condition?:string}} [opts]
+ * 一次读完。`guardrails` / `condition` 缺东西直接抛 `ConfigError`；人设与状态按降级处理。
+ * @param {{dir?:string, condition?:string, persona_snapshot?:boolean, persona_versions_dir?:string}} [opts]
  * @returns {{persona:object, guardrails:object, condition:object, conditions:string[],
- *            dir:string, version:string}}
+ *            affect:object, dir:string, version:string}}
  */
 export function loadConfig(opts = {}) {
   const dir = opts.dir ?? DEFAULT_CONFIG_DIR;
   if (!existsSync(dir)) throw new ConfigError(`config 目录不存在：${dir}`);
 
-  const persona = loadPersona(dir);
+  const persona = loadPersona(dir, { snapshot: opts.persona_snapshot, versions_dir: opts.persona_versions_dir });
   const guardrails = loadGuardrails(dir);
   const conditions = listConditions(dir);
   const condition = loadCondition(dir, opts.condition);
+  const affect = loadAffect(dir);
 
-  // 配置整体版本：三个文件的版本拼起来再哈希，任何一个变了都换版本
-  const version = hashOf([persona.version, guardrails.version, condition.version].join('|'));
-  return { persona, guardrails, condition, conditions, dir, version };
+  // 配置整体版本：四个文件的版本拼起来再哈希，任何一个变了都换版本
+  const version = hashOf([persona.version, guardrails.version, condition.version, affect.version].join('|'));
+  return { persona, guardrails, condition, conditions, affect, dir, version };
 }

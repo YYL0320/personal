@@ -39,9 +39,14 @@ export const MEMORY_KINDS = Object.freeze([
   'interaction',
   'relationship',
   'open_loop',
+  // 人情味三类（`M009` §5.8 / `memory-warmth`）：原话、感受、情绪信号
+  'quote',
+  'feeling',
+  'emotion',
 ]);
 
 // 敏感度默认值（`M009` §5.1）：S0 安全事实、S1 病情与生活、S2 敏感生活、S3 第三人。
+// 原话与感受可能很私人，但仍按 S1 起步，需要更严时由调用方显式抬到 S2。
 const SENSITIVITY_BY_KIND = Object.freeze({
   safety: 'S0',
   condition: 'S1',
@@ -49,6 +54,9 @@ const SENSITIVITY_BY_KIND = Object.freeze({
   interaction: 'S1',
   relationship: 'S1',
   open_loop: 'S1',
+  quote: 'S1',
+  feeling: 'S1',
+  emotion: 'S1',
 });
 
 const IMPORTANCE_BY_KIND = Object.freeze({
@@ -58,6 +66,9 @@ const IMPORTANCE_BY_KIND = Object.freeze({
   interaction: 0.6,
   relationship: 0.4,
   open_loop: 0.8,
+  quote: 0.5,
+  feeling: 0.5,
+  emotion: 0.5,
 });
 
 // 必须回读/轻确认的 kind：未确认只落 pending_confirm，不落值（`M009` §5.2）。
@@ -792,8 +803,9 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     const sensitivity = item.sensitivity ?? SENSITIVITY_BY_KIND[kind];
     const importance = item.importance ?? IMPORTANCE_BY_KIND[kind];
 
-    // 同一来源会话的同一件事重复写 → 幂等
-    const byIdem = item.source_session_id
+    // 同一来源会话的同一件事重复写 → 幂等；`supersede:true` 表示「同一会话内要覆盖旧值」
+    // （人情味情绪只留最强一条，见 `memory-warmth`），此时跳过幂等、走取代链。
+    const byIdem = item.source_session_id && item.supersede !== true
       ? db.one(
           h,
           'SELECT * FROM memory_items WHERE source_session_id = ? AND kind = ? AND key = ?',
@@ -836,8 +848,8 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       h,
       `INSERT INTO memory_items (id, patient_id, kind, layer, key, value_text, value_json, confidence,
          importance, sensitivity, source_type, source_session_id, source_turn_id, valid_from,
-         supersedes_id, status, needs_confirm, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         supersedes_id, status, needs_confirm, created_at, updated_at, half_life_days)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       id,
       item.patient_id,
       kind,
@@ -856,7 +868,9 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       pending ? 'pending_confirm' : 'active',
       pending ? 1 : 0,
       at,
-      at
+      at,
+      // 半衰期逐条存（`M009` §5.6）：开始为空，按 kind 默认；召回抖动时写回
+      Number.isFinite(Number(item.half_life_days)) ? Number(item.half_life_days) : null
     );
     if (supersedes_id) {
       db.run(
@@ -961,6 +975,44 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     return rows.map((r) => ({ ...r, details: unjson(r.details_json), source_turn_ids: unjson(r.source_turn_ids) }));
   }
 
+  /**
+   * 她的状态（`M011` §6.9 / `affect-state`）：每患者一行，两维连续量。
+   * 回落由 `runtime/affect.mjs` 读时算，本文件只存「最后一次调整后的值」。
+   */
+  function getAffect(patient_id) {
+    if (!patient_id) return null;
+    return db.one(h, 'SELECT * FROM affect_state WHERE patient_id = ?', patient_id) ?? null;
+  }
+
+  function saveAffect({ patient_id, comfort, energy, turn_id = null, reason = 'affect_adjust', at = clock() } = {}) {
+    if (!patient_id || !Number.isFinite(Number(comfort)) || !Number.isFinite(Number(energy))) {
+      return fail('invalid_args', 'saveAffect 需要 patient_id 与数值 comfort/energy', { reason: 'missing_field' });
+    }
+    try {
+      return db.tx(h, () => {
+        db.run(
+          h,
+          `INSERT INTO affect_state (patient_id, comfort, energy, updated_at, last_turn_id, last_reason)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(patient_id) DO UPDATE SET
+             comfort = excluded.comfort, energy = excluded.energy,
+             updated_at = excluded.updated_at, last_turn_id = excluded.last_turn_id,
+             last_reason = excluded.last_reason`,
+          patient_id,
+          Number(comfort),
+          Number(energy),
+          at,
+          turn_id,
+          reason
+        );
+        const audit_id = auditMemory({ patient_id, action: 'update', ids: turn_id ? [turn_id] : [], reason, at });
+        return { ok: true, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
+  }
+
   /** 召回命中后回写使用记录（衰减与「用过没有」的依据）。 */
   function touchMemoryUse(ids = [], at = clock()) {
     if (!ids.length) return { ok: true, touched: 0 };
@@ -972,6 +1024,43 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       ...ids
     );
     return { ok: true, touched: r.changes };
+  }
+
+  /**
+   * 召回抖动的写回（`M009` §5.6 / `memory-warmth`）：
+   * 每条只改 `half_life_days`（与可选的 `decay_at` 清除），幅度由 `runtime/memory.mjs`
+   * 算好再传进来——本文件不认识衰减公式，也不重新算时间。
+   * @param {{patient_id:string, updates:Array<{id:string, half_life_days:number, decay_at?:number|null}>,
+   *          at?:number, reason?:string}} input
+   */
+  function setHalfLife({ patient_id, updates = [], at = clock(), reason = 'recall_jitter' } = {}) {
+    if (!patient_id || !Array.isArray(updates) || !updates.length) {
+      return fail('invalid_args', 'setHalfLife 需要 patient_id 与非空 updates', { reason: 'missing_field' });
+    }
+    try {
+      return db.tx(h, () => {
+        const ids = [];
+        for (const u of updates) {
+          if (!u?.id || !Number.isFinite(Number(u.half_life_days))) continue;
+          const clearDecay = u.decay_at === null;
+          db.run(
+            h,
+            `UPDATE memory_items SET half_life_days = ?, updated_at = ?${clearDecay ? ', decay_at = NULL' : ''}
+             WHERE patient_id = ? AND id = ?`,
+            Number(u.half_life_days),
+            at,
+            patient_id,
+            u.id
+          );
+          ids.push(u.id);
+        }
+        if (!ids.length) return { ok: true, updated: 0, audit_id: null };
+        const audit_id = auditMemory({ patient_id, action: 'update', ids, reason, at });
+        return { ok: true, updated: ids.length, audit_id };
+      });
+    } catch (e) {
+      return fail('db_error', textOf(e));
+    }
   }
 
   /** 患者列表（衰减批处理用；只给 id，不碰内容）。 */
@@ -1189,12 +1278,14 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
         patch.memory_snapshot_version !== undefined
           ? patch.memory_snapshot_version
           : (cur?.memory_snapshot_version ?? null),
+      // 温度档位（`M009` §5.9 / `memory-warmth`）：按会话记上一档，供下一回合滞回
+      warmth_tier: patch.warmth_tier !== undefined ? patch.warmth_tier : (cur?.warmth_tier ?? null),
     };
     db.run(
       h,
       `INSERT OR REPLACE INTO session_memory (session_id, rolling_summary, summary_turn_no, open_loops_json,
-         decisions_json, tool_ledger_json, next_agenda, memory_snapshot_version)
-       VALUES (?,?,?,?,?,?,?,?)`,
+         decisions_json, tool_ledger_json, next_agenda, memory_snapshot_version, warmth_tier)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
       session_id,
       next.rolling_summary,
       next.summary_turn_no,
@@ -1202,7 +1293,8 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       next.decisions_json,
       next.tool_ledger_json,
       next.next_agenda,
-      next.memory_snapshot_version
+      next.memory_snapshot_version,
+      next.warmth_tier
     );
     return { ok: true, session_memory: getSessionMemory(session_id) };
   }
@@ -1301,6 +1393,50 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     return out;
   }
 
+  /** outbox 队列的推进口（`turn-orchestration`）：成功 → landed，失败累计次数。 */
+  function landOutbox(id) {
+    if (!id) return { ok: false, code: 'invalid_args' };
+    db.run(
+      h,
+      "UPDATE outbox SET status = 'landed', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ?",
+      clock(),
+      id
+    );
+    return { ok: true, status: 'landed' };
+  }
+
+  /**
+   * 第 `maxAttempts` 次仍失败 → `failed`（不再重试，下一回合进 `P11.unlanded_writes`）。
+   * `attempts` 是本次 drain 已经试过的次数；不传就按库里已有次数 +1。
+   */
+  function failOutbox(id, error, attempts = null, maxAttempts = OUTBOX_MAX_ATTEMPTS) {
+    if (!id) return { ok: false, code: 'invalid_args' };
+    const row = db.one(h, 'SELECT attempts FROM outbox WHERE id = ?', id);
+    const next = Number.isFinite(attempts) ? attempts : (row?.attempts ?? 0) + 1;
+    const status = next >= maxAttempts ? 'failed' : 'pending';
+    db.run(
+      h,
+      'UPDATE outbox SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?',
+      status,
+      next,
+      textOf(error),
+      clock(),
+      id
+    );
+    return { ok: true, status, attempts: next };
+  }
+
+  /** 打断取消：只删本回合还没落库的条目，已 `landed` 的不回滚。 */
+  function dropOutboxTurn({ session_id = null, turn_no = null } = {}) {
+    if (!session_id) return 0;
+    const rows =
+      turn_no == null
+        ? db.all(h, "SELECT id FROM outbox WHERE session_id = ? AND status = 'pending'", session_id)
+        : db.all(h, "SELECT id FROM outbox WHERE session_id = ? AND turn_no = ? AND status = 'pending'", session_id, turn_no);
+    for (const r of rows) db.run(h, 'DELETE FROM outbox WHERE id = ?', r.id);
+    return rows.length;
+  }
+
   /** 下一回合 `P11.unlanded_writes` 的来源：只给 kind 与计数，不把内容再念一遍。 */
   function listUnlandedWrites() {
     return db
@@ -1345,6 +1481,9 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     appendMemoryEvent,
     listMemoryEvents,
     touchMemoryUse,
+    setHalfLife,
+    getAffect,
+    saveAffect,
     listPatients,
     archiveMemory,
     markEventDecay,
@@ -1364,6 +1503,9 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     appendContextManifest,
     enqueueOutbox,
     replayOutbox,
+    landOutbox,
+    failOutbox,
+    dropOutboxTurn,
     listUnlandedWrites,
     listOutbox,
   };

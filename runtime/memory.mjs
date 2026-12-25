@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { getLexicon } from '../retrieval/lexicon.mjs';
 import { tokenize } from '../retrieval/lexical.mjs';
+import { inferEmotion, extractQuote, extractFeeling } from './warmth.mjs';
 
 export const MEMORY_POLICY_VERSION = 'memory-1';
 export const RECALL_TOP_K = 8;
@@ -75,7 +76,28 @@ export const HALF_LIFE_DAYS = Object.freeze({
   life_event: 180,
   decision: 365,
   preference: Infinity,
+  // 人情味三类：14 天基线（`M009` §5.6 已拍板，只用于这一层）
+  quote: 14,
+  feeling: 14,
+  emotion: 14,
 });
+
+// 人情味层（`M009` §5.8）：只有这三类参与 14 天基线、召回抖动与沉底/显式召回。
+export const HUMANE_KINDS = Object.freeze(new Set(['quote', 'feeling', 'emotion']));
+export const HUMANE_BASELINE_DAYS = 14;
+export const HALF_LIFE_JITTER_MIN = 3;
+export const HALF_LIFE_JITTER_MAX = 90;
+export const EXPLICIT_TOP_K = 3;
+export const EXPLICIT_TOKEN_BUDGET = 120;
+
+export const isHumane = (item = {}) => HUMANE_KINDS.has(item.kind);
+
+/** 条目实际用的半衰期：列优先，空则按 kind 默认（临床类不受 14 天影响）。 */
+export function halfLifeOf(item = {}) {
+  const stored = Number(item.half_life_days);
+  if (Number.isFinite(stored) && stored > 0) return stored;
+  return HALF_LIFE_DAYS[item.event_type ?? item.kind] ?? 365;
+}
 
 /** 不衰减：安全项、S0、待确认、未闭环、交互偏好、关系。 */
 export function isDecayExempt(item = {}) {
@@ -93,7 +115,7 @@ export function isDecayExempt(item = {}) {
 /** `importance × 0.5^(age / half_life)`；返回 0–1，供离线归档判定。 */
 export function decayScore(item = {}, now = Date.now()) {
   if (isDecayExempt(item)) return 1;
-  const halfLife = HALF_LIFE_DAYS[item.event_type ?? item.kind] ?? 365;
+  const halfLife = halfLifeOf(item);
   if (!Number.isFinite(halfLife)) return 1;
   const base = item.valid_from ?? item.occurred_at ?? item.created_at ?? now;
   const ageDays = Math.max(0, (now - base) / 86_400_000);
@@ -113,6 +135,14 @@ const termSet = (text, lexicon) => {
   for (const o of oov) set.add(o.text.toLowerCase());
   return set;
 };
+
+// 显式回溯（`M009` §5.6「用户明确提及」）：只有这些说法才读沉底池。
+const EXPLICIT_RECALL_RE = /上次(我)?(说|提)|我跟你说过|你还记得|我之前说过|上次提过|之前跟你提过/;
+
+/** 程序判定「患者明确回溯」，模型不能要求显式召回。 */
+export function detectExplicitRecall(text) {
+  return EXPLICIT_RECALL_RE.test(String(text ?? ''));
+}
 
 /**
  * 意图门：返回 `{pass, reasons}`。`chitchat` 只有带时间词才召回（`M009` §5.4）。
@@ -172,6 +202,8 @@ function candidateOfMemory(row, opening = false) {
     source_type: row.source_type,
     at: row.valid_from ?? row.created_at ?? null,
     decay_at: row.decay_at ?? null,
+    half_life_days: row.half_life_days ?? null,
+    humane: HUMANE_KINDS.has(row.kind),
     confidence: row.confidence ?? null,
     importance: row.importance ?? null,
     sensitivity: row.sensitivity ?? null,
@@ -279,6 +311,8 @@ function prepareRecall(opts) {
   const t0 = now();
   const gate = shouldRecall({ text: opts.text, intent: opts.intent, agenda: opts.agenda, turn_no: opts.turn_no });
   const opening = gate.reasons.includes('opening');
+  // 显式召回（`M009` §5.6）：患者明确回溯才读沉底池；程序判定，模型不能要求
+  const explicit = opts.explicit === undefined ? detectExplicitRecall(opts.text) : Boolean(opts.explicit);
 
   let candidates = [];
   let snapshot = '';
@@ -306,11 +340,13 @@ function prepareRecall(opts) {
     gate,
     candidates,
     snapshot,
+    explicit,
     queryText: opts.text ?? '',
     topK: opts.topK ?? RECALL_TOP_K,
     tokenBudget: opts.tokenBudget ?? RECALL_TOKEN_BUDGET,
     maxPerKind: opts.maxPerKind ?? RECALL_MAX_PER_KIND,
     minScore: opts.minScore ?? RECALL_MIN_SCORE,
+    random: typeof opts.random === 'function' ? opts.random : Math.random,
     t0,
     stamp: t0,
     now,
@@ -319,19 +355,21 @@ function prepareRecall(opts) {
 
 /** 打分与截断。`semantic` 为 `id → 余弦`，空表示只走词面。 */
 function runRecall(ctx, semantic) {
-  const { store, gate, candidates, snapshot, lexicon, queryText, topK, tokenBudget, maxPerKind, minScore, t0, stamp, now } = ctx;
+  const { store, patient_id, gate, candidates, snapshot, lexicon, queryText, topK, tokenBudget, maxPerKind, minScore, t0, stamp, now, explicit, random } = ctx;
   if (!gate.pass) {
-    return { gate, recalled: [], dropped: [], snapshot: '', took_ms: now() - t0, tokens: 0, policy_version: MEMORY_POLICY_VERSION };
+    return { gate, recalled: [], dropped: [], snapshot: '', took_ms: now() - t0, tokens: 0, policy_version: MEMORY_POLICY_VERSION, explicit: false };
   }
 
   const queryTerms = termSet(queryText, lexicon);
   const safetyContext = gate.reasons.includes('safety') || gate.reasons.includes('risk');
   const scored = [];
+  const sunkPool = [];
   const dropped = [];
 
   for (const c of candidates) {
-    // 已归档 / 到期不再召回（`M009` §5.6 衰减）：行还在、审计还在，只是不再取
-    if (c.decay_at != null && c.decay_at <= stamp) {
+    const sunk = c.decay_at != null && c.decay_at <= stamp;
+    // 沉底：主动召回不取；只有显式回溯且是人情味三类才进沉底池（`M009` §5.6）
+    if (sunk && !(explicit && c.humane)) {
       dropped.push({ id: c.id, reason: 'decayed' });
       continue;
     }
@@ -348,15 +386,26 @@ function runRecall(ctx, semantic) {
       dropped.push({ id: c.id, reason: 'sensitive_no_match' });
       continue;
     }
+
+    if (sunk) {
+      // 显式召回：只看词面命中，不按分数补位；带「您上次提过」由渲染层加
+      if (rel > 0) sunkPool.push({ ...c, rel });
+      else dropped.push({ id: c.id, reason: 'decayed' });
+      continue;
+    }
+
     const eligible = rel > 0 || c.pinned || (c.sensitivity === 'S0' && safetyContext);
     if (!eligible) continue;
 
     const importance = c.importance ?? DEFAULT_IMPORTANCE[c.kind] ?? 0.4;
     const confidence = c.confidence ?? 0.6;
     const pinned = c.pinned ? 1 : 0;
-    const score =
+    let score =
       0.45 * rel + 0.2 * recencyOf(c.at, stamp) + 0.2 * importance + 0.1 * confidence + 0.05 * pinned;
-    scored.push({ ...c, score, rel });
+    // 人情味三类：召回分乘 `decayed`，越旧越难进 top-8；临床类只按 importance（§5.6）
+    const decayed = c.humane ? decayScore({ ...c, valid_from: c.at }, stamp) : null;
+    if (c.humane) score *= decayed;
+    scored.push({ ...c, score, rel, decayed });
   }
 
   scored.sort((a, b) => b.score - a.score || String(a.id).localeCompare(String(b.id)));
@@ -381,6 +430,22 @@ function runRecall(ctx, semantic) {
     recalled.push(c);
   }
 
+  // 显式召回：top-3 / ≤120 token，必须词面命中（§5.6「显式召回」）
+  if (explicit && sunkPool.length) {
+    sunkPool.sort((a, b) => b.rel - a.rel || String(a.id).localeCompare(String(b.id)));
+    let explicitTokens = 0;
+    let explicitCount = 0;
+    for (const c of sunkPool) {
+      if (explicitCount >= EXPLICIT_TOP_K) break;
+      const t = Math.ceil(String(c.text ?? '').length * 0.7);
+      if (explicitTokens + t > EXPLICIT_TOKEN_BUDGET) continue;
+      explicitTokens += t;
+      explicitCount += 1;
+      tokens += t;
+      recalled.push({ ...c, score: c.rel, explicit_recall: true });
+    }
+  }
+
   if (recalled.length && typeof store.touchMemoryUse === 'function') {
     try {
       store.touchMemoryUse(
@@ -392,8 +457,34 @@ function runRecall(ctx, semantic) {
     }
   }
 
+  // 召回抖动（`M009` §5.6）：只抖人情味三类，写回半衰期；停机时显式召回可回主动池
+  const humane = recalled.filter((c) => c.source === 'memory' && c.humane);
+  if (humane.length && typeof store.setHalfLife === 'function') {
+    const jitterOf = (c) => {
+      const base = halfLifeOf(c);
+      const next = Math.min(
+        HALF_LIFE_JITTER_MAX,
+        Math.max(HALF_LIFE_JITTER_MIN, base * (0.5 + random()))
+      );
+      return Math.round(next * 100) / 100;
+    };
+    const updates = humane.map((c) => {
+      const half_life_days = jitterOf(c);
+      const after = decayScore({ ...c, valid_from: c.at, half_life_days }, stamp);
+      const clears = c.decay_at != null && after >= DECAY_ARCHIVE_FLOOR;
+      return { id: c.id, half_life_days, ...(clears ? { decay_at: null } : {}) };
+    });
+    try {
+      const reason = humane.some((c) => c.explicit_recall) ? 'explicit_recall' : 'recall_jitter';
+      store.setHalfLife({ patient_id, updates, at: stamp, reason });
+    } catch {
+      /* 抖动写失败不影响本回合召回 */
+    }
+  }
+
   return {
     gate,
+    explicit: Boolean(explicit),
     recalled: recalled.map((c, i) => ({
       id: c.id,
       source: c.source,
@@ -407,6 +498,7 @@ function runRecall(ctx, semantic) {
       confidence: c.confidence,
       sensitivity: c.sensitivity,
       pinned: c.pinned,
+      ...(c.explicit_recall ? { explicit_recall: true } : {}),
       rank: i + 1,
     })),
     dropped,
@@ -415,6 +507,88 @@ function runRecall(ctx, semantic) {
     tokens,
     policy_version: MEMORY_POLICY_VERSION,
   };
+}
+
+// ---------------------------------------------------------------- 人情味三类写入（`M009` §5.8）
+
+const shortTextHash = (s) => createHash('sha256').update(String(s)).digest('hex').slice(0, 12);
+const INTENSITY_RANK = Object.freeze({ 轻: 1, 中: 2, 强: 3 });
+
+/**
+ * 回合末从患者原话派生 `quote` / `feeling` / `emotion`，走 `store.proposeMemory` 单写者。
+ *
+ * 三条边界（`M009` §5.8）：
+ *   1. `quote` 逐字、≤40 字；`feeling` 只取一个分句、不扩写；没有线索就不写；
+ *   2. `emotion` 同会话同类只留强度最高一条；`说不清` / `平静` 不落库（不提供信号，只增噪）；
+ *   3. 写失败只记进 `failed`，不影响回合（`M009` §6.6）。
+ *
+ * @param {{store:object, patient_id:string, session_id:string, turn_id?:string|null,
+ *          text?:string, at?:number|null, emotion?:object|null}} input
+ */
+export function writeHumaneMemories({
+  store,
+  patient_id,
+  session_id,
+  turn_id = null,
+  text = '',
+  at = null,
+  emotion,
+} = {}) {
+  if (!store || !patient_id || !session_id) return { ok: false, code: 'invalid_args', written: [], failed: [] };
+  const ts = Number.isFinite(at) ? at : Date.now();
+  const written = [];
+  const failed = [];
+
+  const push = (kind, payload, extra = {}) => {
+    try {
+      const r = store.proposeMemory({
+        patient_id,
+        kind,
+        source_session_id: session_id,
+        source_turn_id: turn_id,
+        source_type: payload.source_type ?? 'patient_said',
+        half_life_days: HALF_LIFE_DAYS[kind],
+        valid_from: ts,
+        ...payload,
+      });
+      written.push({ kind, item_id: r?.item_id ?? null, duplicate: Boolean(r?.duplicate), ...extra });
+    } catch (e) {
+      failed.push({ kind, message: String(e?.message ?? e) });
+    }
+  };
+
+  const quote = extractQuote(text);
+  if (quote) push('quote', { key: `quote.${shortTextHash(quote)}`, value_text: quote, importance: 0.5 });
+
+  const feeling = extractFeeling(text);
+  if (feeling && feeling !== quote) {
+    push('feeling', { key: `feeling.${shortTextHash(feeling)}`, value_text: feeling, importance: 0.5 });
+  }
+
+  const signal = emotion !== undefined ? emotion : inferEmotion(text);
+  if (signal && signal.label !== '说不清' && signal.label !== '平静') {
+    const existing = store
+      .listMemoryItems(patient_id, { kinds: ['emotion'], limit: 100 })
+      .filter((r) => r.source_session_id === session_id && r.value_json?.label === signal.label);
+    const top = existing.reduce((m, r) => Math.max(m, INTENSITY_RANK[r.value_json?.intensity] ?? 0), 0);
+    if ((INTENSITY_RANK[signal.intensity] ?? 0) > top) {
+      push(
+        'emotion',
+        {
+          key: `emotion.${session_id}.${signal.label}`,
+          value_text: `${signal.label}·${signal.intensity}`,
+          value_json: { label: signal.label, intensity: signal.intensity, modality: signal.modality },
+          source_type: signal.source_type,
+          importance: 0.5,
+          // 同会话同标签已被更弱的信号占用时，覆盖它（取代表情只留最强一条）
+          ...(existing.length ? { supersede: true } : {}),
+        },
+        { label: signal.label, intensity: signal.intensity }
+      );
+    }
+  }
+
+  return { ok: true, written, failed, emotion: signal ?? null };
 }
 
 // ---------------------------------------------------------------- 情节派生（`M009` §4.6 / §5.6）

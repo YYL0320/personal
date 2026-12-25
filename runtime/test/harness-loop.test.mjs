@@ -478,11 +478,15 @@ test('C1 任务卡：当前问题取自 ask_sequence，缺配置就不渲染', a
     assert.match(tail, /目标：拿到最近一次血压读数/);
     assert.match(tail, /放弃：追问 2 次不答/);
     const manifest = db.one(f.h, 'SELECT dropped_json FROM context_manifest ORDER BY rowid DESC LIMIT 1');
-    const progress = JSON.parse(manifest.dropped_json).progress;
+    const dropped = JSON.parse(manifest.dropped_json);
+    const progress = dropped.progress;
     assert.equal(progress.current_question, '读数', '回放快照要带当前问题');
     assert.equal(progress.current_goal, '拿到最近一次血压读数');
     assert.equal(progress.stop_after, 2);
     assert.equal(progress.ask_total, 4);
+    assert.equal(dropped.persona_version, CONFIG.persona.version, 'manifest 要记人设版本');
+    assert.ok(Array.isArray(dropped.fragment_ids) && dropped.fragment_ids.includes('identity.core'), 'manifest 要记片段 id');
+    assert.ok(dropped.warmth_tier >= 0 && dropped.warmth_tier <= 4);
     assert.equal(r.text, '好。');
   } finally {
     f.done();

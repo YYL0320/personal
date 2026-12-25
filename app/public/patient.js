@@ -46,7 +46,9 @@ const S = {
   speaking: false,
   abort: null,
   ttsAbort: null,
+  warmthTier: 1,           // 本回合温度档（服务端估好随回合返回；TTS 只认它）
   pendingNewTurn: false,   // 新一轮助手回复的第一句开流前抬 turnId（口型按 turnId 门控）
+  lastTurnNo: null,        // 上一回合号：打断时用它让服务端只取消这一回合的未提交写入
 };
 
 let LP = null; // 口型播放 / 渲染适配（首次出声时创建，AudioContext 为时钟与声源）
@@ -293,15 +295,47 @@ function splitSentences(text) {
 
 // ---------- 说话 ----------
 let ttsChain = Promise.resolve();
+// 句队列代号：打断时 +1，队列里还没开播的句子看到代号变了就不再出声（`M011` §6.10.4）
+let ttsGen = 0;
 
 function enqueueSpeak(text) {
-  ttsChain = ttsChain.then(() => speakOne(text)).catch((e) => {
+  const gen = ttsGen;
+  ttsChain = ttsChain.then(() => {
+    if (gen !== ttsGen) return; // 已被打断：队列里剩下的句子不再播
+    return speakOne(text);
+  }).catch((e) => {
     if (e?.name === 'AbortError') return;
     console.warn('TTS 失败', e);
     setLine('声音没能出来：' + e.message, true);
     setMode('idle');
   });
   return ttsChain;
+}
+
+// 清句队列：还没开播的句子全部作废，正在播的立即停
+function clearSpeechQueue() {
+  ttsGen += 1;
+  ttsChain = Promise.resolve();
+  S.ttsAbort?.abort();
+  stopSpeaking();
+}
+
+// 通知服务端取消该回合（只丢未提交的 outbox 条目；已落库的写入不回滚）
+function cancelTurnOnServer(turnNo) {
+  if (!S.sessionId) return;
+  fetch('/api/session/turn/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: S.sessionId, turn_no: turnNo ?? S.lastTurnNo }),
+  }).catch(() => {});
+}
+
+// 新按下即打断：停请求、清队列、停播报、通知服务端
+function interruptTurn() {
+  S.abort?.abort();
+  clearSpeechQueue();
+  cancelTurnOnServer();
+  S.busy = false;
 }
 
 async function speakOne(text) {
@@ -318,7 +352,8 @@ async function speakOne(text) {
   const res = await fetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: sent.readForm }),
+    // 只传档位：语气由服务端按人设元数据映射（`M011` §6.7.1），不传自由文本
+    body: JSON.stringify({ text: sent.readForm, warmth_tier: S.warmthTier ?? 1 }),
     signal: ctrl.signal,
   });
   if (!res.ok) throw new Error((await res.text()).slice(0, 200));
@@ -404,6 +439,9 @@ async function turn(userText, audioWav) {
 
     const reply = String(j.text ?? '').trim();
     if (!reply) throw new Error('她这次没说出话');
+    S.lastTurnNo = Number.isInteger(j.turn_no) ? j.turn_no : null;
+    // 温度档随回合固定：本回合所有句子用同一档，句子之间不漂移
+    S.warmthTier = Number.isInteger(j.warmth_tier) ? j.warmth_tier : 1;
     setLine(reply);
     for (const sentence of splitSentences(reply)) enqueueSpeak(sentence);
 
@@ -427,7 +465,9 @@ async function turn(userText, audioWav) {
 let micStream = null, recorder = null, recChunks = [], wantListen = false;
 
 async function startListening() {
-  if (S.busy || A.loadToken === 0) return;
+  if (A.loadToken === 0) return;
+  // 正忙或在说话时按下：打断这一轮（停请求、清句队列、通知服务端取消）
+  if (S.busy || S.speaking) interruptTurn();
   wantListen = true;
   if (S.speaking) stopSpeaking();           // 打断
   try {
@@ -481,7 +521,7 @@ el.talk.addEventListener('pointerleave', () => { if (recorder?.state === 'record
 
 // 说到一半按按钮：直接打断，不用先点暂停
 el.talk.addEventListener('click', () => {
-  if (S.speaking && !S.busy) { stopSpeaking(); setMode('idle'); }
+  if (S.speaking && !S.busy) { interruptTurn(); setMode('idle'); }
 });
 
 function openSheet() {
@@ -509,7 +549,7 @@ function sendTyped() {
   if (!t) return;
   el.typeInput.value = '';
   closeSheet();
-  if (S.busy) { S.abort?.abort(); S.ttsAbort?.abort(); stopSpeaking(); S.busy = false; }
+  if (S.busy) interruptTurn();
   turn(t, null);
 }
 

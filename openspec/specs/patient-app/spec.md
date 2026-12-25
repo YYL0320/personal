@@ -31,7 +31,7 @@
 
 ### Requirement: 回合走 harness 并进入持久上下文
 
-患者每一次发言 SHALL 通过服务端会话回合接口交给 `runHarnessTurn`；该回合 MUST 先落 `turn` 行、在一事务内提交 `spoken_text` 与工具审计，且后续回合的上下文 MUST 包含最近 6 轮患者原话与医生回复。
+患者每一次发言 SHALL 通过服务端会话回合接口交给 `runHarnessTurn`；该回合 MUST 先落 `turn` 行、在一事务内提交 `spoken_text` 与工具审计，且后续回合的上下文 MUST 包含最近 6 轮患者原话与医生回复。回合响应 MUST 带本回合的 `warmth_tier`（0–4；闸门短路为 0），供患者端 TTS 使用；同一回合内该档位 MUST 固定。
 
 #### Scenario: 第二轮能看到第一轮
 - **WHEN** 患者先说明一个事实，再在下一轮追问
@@ -40,6 +40,10 @@
 #### Scenario: 回合落库
 - **WHEN** 任一回合完成
 - **THEN** `turns` 表存在该 `(session_id, turn_no)` 行且 `committed_at` 非空
+
+#### Scenario: 档位随响应返回
+- **WHEN** 一个常规随访回合完成
+- **THEN** 响应体 MUST 含 `warmth_tier`，且该回合所有 TTS 请求 MUST 使用同一档位
 
 ### Requirement: 28/30 分钟收尾
 
@@ -79,3 +83,27 @@
 
 - **WHEN** 请求 `GET /api/memory` 不带 `patient_id`
 - **THEN** 返回 400，不返回任何患者数据
+
+### Requirement: TTS 语气只由档位决定
+
+患者端 SHALL 只向 `/api/tts` 传 `text` 与 `warmth_tier`，MUST NOT 传自由文本语气指令。服务端 MUST 按人设元数据的 `warmth.tN.voice_instruct` 取语气；收到 `instruct` 字段 MUST 返回 400 且不调用上游；档位缺失、非整数或越界 MUST 回内置 T1；日志 MUST 只记档位，不记患者内容。
+
+#### Scenario: 拒收自由文本
+- **WHEN** 客户端向 `/api/tts` 传 `instruct`
+- **THEN** 服务 MUST 返回 400，且 MUST NOT 调用上游 TTS
+
+#### Scenario: 缺档回 T1
+- **WHEN** 请求体没有 `warmth_tier`
+- **THEN** 服务 MUST 用 T1 的 `voice_instruct`，请求照常成功
+
+### Requirement: 打断清队列与服务端取消
+
+患者端 MUST 在新按下（按住说话或发送打字）时：中止在途回合请求、清空尚未开播的句子队列、停止当前播报，并调用 `POST /api/session/turn/cancel` 通知服务端取消该回合。请求体 MUST 至少带 `session_id`，可选 `turn_no`。服务端 MUST 返回被丢弃的未提交条目数，MUST NOT 回滚已提交的写入。回合响应 MUST 带 `turn_no`，供客户端下一次取消定位。
+
+#### Scenario: 说话中途按一下
+- **WHEN** 她正在播报时患者按下按钮
+- **THEN** 声音 MUST 立即停止，队列中未播的句子 MUST 不再出声，服务端 MUST 收到取消请求
+
+#### Scenario: 取消响应
+- **WHEN** 服务端收到取消请求
+- **THEN** MUST 返回 200 与 `{ dropped }`，MUST NOT 报错即使该回合已无待写条目

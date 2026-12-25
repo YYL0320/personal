@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
+import { DEFAULT_PERSONA_VERSIONS_DIR, loadPersonaSnapshot } from '../runtime/persona.mjs';
+
 export async function replayTurn({ h, config, store, turn_id }) {
   const db = await import('../runtime/db.mjs');
   const { buildV2Pack, buildLegacyPack } = await import('../runtime/prompt.mjs');
@@ -44,6 +46,7 @@ export async function replayTurn({ h, config, store, turn_id }) {
   const now = turn.created_at ?? session.started_at;
 
   let pack;
+  let personaSnapshotMissing = false;
   if (String(turn.prompt_version ?? '').startsWith('legacy')) {
     pack = buildLegacyPack({
       session,
@@ -56,10 +59,22 @@ export async function replayTurn({ h, config, store, turn_id }) {
   } else {
     const progress = dropped?.progress ?? { window: 'W_BASE' };
     const runner = createToolRunner({ store, session_id: session.id, patient_id: session.patient_id });
+    // 人设按 manifest 的版本取快照（`M011` §6.5）：人设改了，旧回合也要按旧材料重建
+    const wantedVersion = dropped?.persona_version ?? null;
+    let persona = config?.persona;
+    if (wantedVersion && persona?.version !== wantedVersion) {
+      const snapshot = loadPersonaSnapshot(wantedVersion, { rootDir: DEFAULT_PERSONA_VERSIONS_DIR });
+      if (snapshot) persona = snapshot;
+      else personaSnapshotMissing = true;
+    }
     // P12 的召回内容按回合当时的清单回放：记忆后面会变，只按 id 重查会漂移（M009 §6.5）
     const mem = dropped?.memory ?? null;
     pack = buildV2Pack({
-      persona: config?.persona,
+      persona,
+      warmth_tier: dropped?.warmth_tier ?? 1,
+      // 状态按当时记录回放（`M011` §6.9.5）：旧回合没有该字段则回基础态
+      affect: dropped?.affect_before ?? undefined,
+      affect_version: dropped?.affect_version ?? null,
       guardrails: config?.guardrails,
       condition: config?.condition,
       session,
@@ -103,6 +118,7 @@ export async function replayTurn({ h, config, store, turn_id }) {
     replayed_hash: pack.pack_hash,
     diff_slots: diff,
     tokens: pack.tokens,
+    persona_snapshot_missing: personaSnapshotMissing,
     // 调试台（`app/public/harness.html`）要看到「模型当时看到什么」：槽内容与进度快照都带出来
     progress: dropped?.progress ?? null,
     model: dropped?.model ?? null,

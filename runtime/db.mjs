@@ -314,11 +314,95 @@ ALTER TABLE memory_items ADD COLUMN decay_at INTEGER;
 CREATE INDEX IF NOT EXISTS idx_memory_decay ON memory_items (patient_id, decay_at);
 `;
 
+// ---------------------------------------------------------------- 迁移 v4
+//
+// 人情味与温度（`M009` §5.6 / §5.8 / §5.9 / `memory-warmth`）。
+// SQLite 不能改 CHECK，所以要放宽 `memory_items.kind` 只能重建表：
+//   1. 新表的列与 v2 完全一致，只放宽 kind 枚举并加 `half_life_days`；
+//   2. 旧行原样拷贝（`half_life_days` 先留空，按 kind 默认）；
+//   3. 索引按原名重建；`memory_links` 只存 id，不受影响。
+// `session_memory.warmth_tier` 按会话记住上一档，供温度滞回。
+const SCHEMA_V4 = `
+CREATE TABLE memory_items_v4 (
+  id                TEXT PRIMARY KEY,
+  patient_id        TEXT NOT NULL REFERENCES patient (id),
+  kind              TEXT NOT NULL CHECK (kind IN
+                      ('safety','condition','lifestyle','interaction','relationship','open_loop',
+                       'quote','feeling','emotion')),
+  layer             TEXT,
+  key               TEXT NOT NULL,
+  value_text        TEXT,
+  value_json        TEXT,
+  confidence        REAL,
+  importance        REAL,
+  sensitivity       TEXT,
+  source_type       TEXT NOT NULL CHECK (source_type IN
+                      ('patient_said','inferred','document','system')),
+  source_session_id TEXT,
+  source_turn_id    TEXT,
+  valid_from        INTEGER NOT NULL,
+  valid_to          INTEGER,
+  supersedes_id     TEXT,
+  status            TEXT NOT NULL CHECK (status IN
+                      ('active','superseded','disputed','pending_confirm','deleted')),
+  needs_confirm     INTEGER NOT NULL DEFAULT 0,
+  last_used_at      INTEGER,
+  use_count         INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  decay_at          INTEGER,
+  half_life_days    REAL
+);
+
+INSERT INTO memory_items_v4 (
+  id, patient_id, kind, layer, key, value_text, value_json, confidence, importance, sensitivity,
+  source_type, source_session_id, source_turn_id, valid_from, valid_to, supersedes_id, status,
+  needs_confirm, last_used_at, use_count, created_at, updated_at, decay_at, half_life_days)
+SELECT
+  id, patient_id, kind, layer, key, value_text, value_json, confidence, importance, sensitivity,
+  source_type, source_session_id, source_turn_id, valid_from, valid_to, supersedes_id, status,
+  needs_confirm, last_used_at, use_count, created_at, updated_at, decay_at, NULL
+FROM memory_items;
+
+DROP TABLE memory_items;
+ALTER TABLE memory_items_v4 RENAME TO memory_items;
+
+CREATE UNIQUE INDEX idx_memory_active ON memory_items (patient_id, kind, key)
+                                     WHERE status IN ('active','pending_confirm');
+CREATE INDEX idx_memory_patient_kind ON memory_items (patient_id, status, kind);
+CREATE INDEX idx_memory_valid        ON memory_items (patient_id, valid_to);
+CREATE INDEX idx_memory_key          ON memory_items (patient_id, key);
+CREATE INDEX idx_memory_decay        ON memory_items (patient_id, decay_at);
+CREATE INDEX idx_memory_half_life    ON memory_items (patient_id, half_life_days);
+
+ALTER TABLE session_memory ADD COLUMN warmth_tier INTEGER;
+`;
+
+// ---------------------------------------------------------------- 迁移 v5
+//
+// 她的状态（`M011` §6.9 / `affect-state`）：每患者一行，两维连续量。
+// 回落不写库（读时算），只有真正调整才推进 `updated_at`。
+const SCHEMA_V5 = `
+CREATE TABLE affect_state (
+  patient_id   TEXT PRIMARY KEY REFERENCES patient (id),
+  comfort      REAL NOT NULL,
+  energy       REAL NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  last_turn_id TEXT,
+  last_reason  TEXT
+);
+`;
+
 export const MIGRATIONS = [
   { version: 1, name: 'patient-store-v1', sql: SCHEMA_V1 },
   { version: 2, name: 'context-memory-v1', sql: SCHEMA_V2 },
   { version: 3, name: 'memory-decay-v1', sql: SCHEMA_V3 },
+  { version: 4, name: 'memory-warmth-v1', sql: SCHEMA_V4 },
+  { version: 5, name: 'affect-state-v1', sql: SCHEMA_V5 },
 ];
+
+/** 代码里登记的最新迁移号（健康页比对 `schema_version` 用，只读）。 */
+export const latestVersion = () => Math.max(...MIGRATIONS.map((m) => m.version));
 
 const META_DDL = `
 CREATE TABLE IF NOT EXISTS schema_version (

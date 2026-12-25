@@ -10,6 +10,8 @@ import { createKb } from '../kb/index.mjs';
 import { createCiter } from '../retrieval/cite.mjs';
 import { createMount } from './mount.mjs';
 import { memoryView } from '../runtime/memory.mjs';
+import { ttsPlan } from '../runtime/warmth.mjs';
+import { loadConfig } from '../runtime/config.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(here, 'public');
@@ -36,16 +38,21 @@ const PATIENT_DB = process.env.PATIENT_DB_PATH || join(here, '..', 'data', 'pati
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const isLocalReq = (req) => LOOPBACK.has(req.socket?.remoteAddress ?? '');
 
-if (!KEY) {
-  console.error('缺少 MIMO_API_KEY。在 app/.env 里写 MIMO_API_KEY=sk-xxx');
-  process.exit(1);
+// 温度档 → TTS 语气（`M011` §6.7.1）：只认人设元数据里的 voice_instruct；
+// 人设起不来或没这个字段时由 `ttsPlan` 回内置 T1，不影响出声。
+let ttsPersona = null;
+let ttsPersonaLoaded = false;
+function personaForTts() {
+  if (ttsPersonaLoaded) return ttsPersona;
+  ttsPersonaLoaded = true;
+  try {
+    ttsPersona = loadConfig().persona ?? null;
+  } catch (e) {
+    console.error(`人设未就绪，TTS 回内置语气：${e?.message || e}`);
+    ttsPersona = null;
+  }
+  return ttsPersona;
 }
-
-const MODEL = {
-  asr: 'mimo-v2.5-asr',
-  llm: process.env.MIMO_LLM || 'mimo-v2.6-pro-ultraspeed',
-  tts: 'mimo-v2.5-tts',
-};
 
 // 知识库（摄入是离线批处理，跟对话链路互不依赖；起不来也不该拦服务）
 let kb = null;
@@ -324,13 +331,25 @@ const server = createServer(async (req, res) => {
     }
 
     if (p === '/api/tts' && req.method === 'POST') {
-      const { text, instruct } = JSON.parse((await readBody(req)).toString('utf8'));
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const text = String(body?.text ?? '');
       if (!text) return json(res, 400, { error: 'text required' });
+      // 只收档位：语气指令由人设元数据映射，客户端不能自带文案（`M011` §6.7.1）
+      const plan = ttsPlan(body, personaForTts());
+      if (!plan.ok) {
+        return json(res, 400, { error: 'instruct 已停用，请传 warmth_tier（0–4）', code: plan.code });
+      }
+      console.log(`[tts] warmth_tier=${plan.tier}`);
       return proxySSE(res, '/chat/completions', {
         model: MODEL.tts,
         stream: true,
         messages: [
-          { role: 'user', content: instruct || '用平静、专业、语速稍慢的女医生语气。' },
+          { role: 'user', content: plan.instruct },
           { role: 'assistant', content: text },
         ],
         audio: { format: 'pcm' },
@@ -378,6 +397,24 @@ const server = createServer(async (req, res) => {
       try {
         const out = await getMount().runTurn({ session_id, patient_text: text, is_active: () => !closed });
         return json(res, out.status ?? 200, out);
+      } catch (e) {
+        return json(res, 503, { error: String(e?.message || e), code: 'mount_unavailable' });
+      }
+    }
+
+    // 打断取消（`M011` §6.10.4）：只丢该回合尚未提交的 outbox 条目，已落库的不回滚
+    if (p === '/api/session/turn/cancel' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req, 16 * 1024)).toString('utf8') || '{}');
+      } catch {
+        return json(res, 400, { error: 'body 不是合法 JSON', code: 'bad_request' });
+      }
+      const session_id = String(body?.session_id ?? '');
+      if (!session_id) return json(res, 400, { error: 'session_id required', code: 'bad_request' });
+      const turn_no = Number.isInteger(body?.turn_no) ? body.turn_no : null;
+      try {
+        return json(res, 200, getMount().cancelTurn({ session_id, turn_no }));
       } catch (e) {
         return json(res, 503, { error: String(e?.message || e), code: 'mount_unavailable' });
       }

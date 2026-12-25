@@ -1,0 +1,8 @@
+{
+  "drift_hours": 2,
+  "dimensions": [
+    { "id": "comfort", "label": "舒服度", "min": -1, "max": 1, "step": 0.1, "neutral": 0.2, "baseline": 0.2 },
+    { "id": "energy", "label": "精力", "min": 0, "max": 1, "step": 0.1, "neutral": 0.5, "baseline": 0.8 }
+  ],
+  "emotion_delta": {}
+}

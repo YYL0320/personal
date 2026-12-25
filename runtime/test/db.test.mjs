@@ -29,6 +29,7 @@ const T13 = [
 
 // C3 的长期记忆四表（M009 §7.1）：迁移 v2 新建，与首迁的 13 张并存
 const MEMORY4 = ['memory_items', 'memory_events', 'memory_links', 'memory_audit'];
+const AFFECT1 = ['affect_state'];
 
 function tmpDir() {
   return mkdtempSync(join(tmpdir(), 'patient-db-'));
@@ -119,18 +120,25 @@ test('1.3 迁移前留快照，快照能被打开；快照失败迁移不开始'
   }
 });
 
-test('1.4 表结构：首迁 13 张 + 迁移 v2 四张记忆表，session_memory 恰 8 列，外键无悬空', () => {
+test('1.4 表结构：首迁 13 张 + 迁移 v2 四张记忆表，session_memory 恰 9 列，外键无悬空', () => {
   withDb((h) => {
     const { tables, columns } = db.describe(h);
     const names = tables.filter((t) => t.type === 'table').map((t) => t.name).sort();
-    assert.deepEqual(names, [...T13, ...MEMORY4].sort());
-    assert.equal(columns.session_memory.length, 8, '三张最小表只许加列，不许在 C3 里改列');
+    assert.deepEqual(names, [...T13, ...MEMORY4, ...AFFECT1].sort());
+    // v4（memory-warmth）只加列：warmth_tier 是第 9 列，原有 8 列不改语义
+    assert.equal(columns.session_memory.length, 9, '三张最小表只许加列，不许改列');
     assert.ok(columns.session_memory.includes('tool_ledger_json'));
+    assert.ok(columns.session_memory.includes('warmth_tier'));
     assert.ok(columns.evidence_ledger.includes('result_id'));
     assert.equal(tables.find((t) => t.name === 'evidence_ledger').type, 'table');
 
     for (const t of MEMORY4) assert.equal(tables.find((x) => x.name === t)?.type, 'table', `${t} 应由迁移 v2 建好`);
-    for (const col of ['kind', 'key', 'value_text', 'supersedes_id', 'valid_to', 'sensitivity', 'status']) {
+    // v5（affect-state）：每患者一行两维状态
+    assert.equal(tables.find((x) => x.name === 'affect_state')?.type, 'table', 'affect_state 应由迁移 v5 建好');
+    for (const col of ['patient_id', 'comfort', 'energy', 'updated_at', 'last_turn_id', 'last_reason']) {
+      assert.ok(columns.affect_state.includes(col), `affect_state 缺列 ${col}`);
+    }
+    for (const col of ['kind', 'key', 'value_text', 'supersedes_id', 'valid_to', 'sensitivity', 'status', 'decay_at', 'half_life_days']) {
       assert.ok(columns.memory_items.includes(col), `memory_items 缺列 ${col}`);
     }
     assert.ok(columns.memory_events.includes('occurred_at'));

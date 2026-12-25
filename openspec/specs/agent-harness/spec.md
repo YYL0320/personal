@@ -99,7 +99,7 @@
 
 ### Requirement: `PromptPack` v2 与 legacy 冻结
 
-`PromptPack` v2 MUST 含 P1–P11 与 `tools[]`，槽序 MUST 缓存友好（稳定前缀在前）。legacy（P1–P10）MUST 作为冻结快照独立实现，MUST NOT 与 v2 共享渲染函数或常量。同输入 MUST 产出同一 `pack_hash`；裁剪与压缩 MUST 计入 hash。
+`PromptPack` v2 MUST 含 P1–P11 与 `tools[]`，槽序 MUST 缓存友好（稳定前缀在前）。`P1` MUST 渲染为 `[人设材料]` 块（常驻三片 + 当前温度片 + 场景片 ≤1），预算 MUST ≤440 token；超预算 MUST 先裁场景片，MUST NOT 裁 `P2` / `P3`。当前温度片 MUST 由程序给出的 `warmth_tier`（0–4）决定；缺省、非整数或越界 MUST 取 T1。`P14` MUST 渲染在 system 最末（`P13` 之后），上限 MUST ≤40 token，内容是她的舒服度 / 精力与微调说明；legacy MUST NOT 含 `P14`。legacy（P1–P10）MUST 作为冻结快照独立实现，MUST NOT 与 v2 共享渲染函数或常量。同输入 MUST 产出同一 `pack_hash`；裁剪与压缩 MUST 计入 hash，`P1` 片段、温度档或 `P14` 状态变更 MUST 使 hash 改变。
 
 #### Scenario: 改 v2 不影响回滚基线
 - **WHEN** 修改 v2 的某个槽
@@ -112,6 +112,30 @@
 #### Scenario: 未落库告知进 P11
 - **WHEN** 上回合有 outbox 条目最终 `failed`
 - **THEN** `P11.unlanded_writes` MUST 非空，且只含 `kind` 与计数
+
+#### Scenario: P1 超预算先裁场景片
+- **WHEN** `P1` 渲染后超过 440 token
+- **THEN** 系统 MUST 先移除场景片并重算，`P2` / `P3` MUST 保持完整
+
+#### Scenario: 人设版本进 manifest
+- **WHEN** 一个回合完成组装
+- **THEN** `context_manifest` MUST 含 `persona_version` 与 `fragment_ids`，回放 MUST 能按这两项重建同一 `P1` 与 `pack_hash`
+
+#### Scenario: 温度档决定温度片
+- **WHEN** 程序给出 `warmth_tier=2`
+- **THEN** `P1` MUST 选 `warmth.t2` 片段，MUST NOT 渲染其他温度档的材料
+
+#### Scenario: 非法档回 T1
+- **WHEN** 调用方传入 `warmth_tier=9` 或非整数
+- **THEN** `P1` MUST 按 T1 选材，渲染 MUST NOT 报错
+
+#### Scenario: P14 在最后
+- **WHEN** 一个 v2 回合完成组装
+- **THEN** `P14` MUST 是 system 块的最后一个槽，且 MUST 含 `[状态·数据]`
+
+#### Scenario: legacy 不渲染 P14
+- **WHEN** 走 legacy 路径
+- **THEN** 请求里 MUST NOT 出现 `[状态·数据]`，`pack_hash` MUST 与改动前一致
 
 ### Requirement: 可回滚
 
@@ -151,7 +175,7 @@
 
 ### Requirement: PromptPack v2 的长时记忆槽
 
-`PromptPack v2` SHALL 增加 `P12 长时记忆` 槽，渲染在尾部 system 块（`P10` / `P11` 之后、当前患者原话之前）；召回为空时 MUST NOT 渲染该槽。`pack_hash` MUST 覆盖召回条目 id 与 `memory_snapshot_version`，使「记忆变了」与「前缀变了」可区分。
+`PromptPack v2` SHALL 增加 `P12 长时记忆` 槽，渲染在尾部 system 块（`P10` / `P11` 之后、当前患者原话之前）；召回为空时 MUST NOT 渲染该槽。人情味三类进 `P12` 时 MUST 带出处；`quote` MUST 逐字呈现、MUST NOT 改写成她的转述；显式召回的条目 MUST 标注「您上次提过」，且与普通召回共用条数与预算。`pack_hash` MUST 覆盖召回条目 id 与 `memory_snapshot_version`，使「记忆变了」与「前缀变了」可区分。
 
 #### Scenario: 有召回
 - **WHEN** 本回合召回 2 条记忆
@@ -160,6 +184,14 @@
 #### Scenario: 无召回
 - **WHEN** 本回合召回为空
 - **THEN** 请求里没有 `P12` 文本，`P10` / `P11` 与之前一致
+
+#### Scenario: 原话逐字进 P12
+- **WHEN** 召回一条 `quote`「夜里总醒，一醒就想着孩子的事」
+- **THEN** `P12` 的行 MUST 包含该原话逐字内容，并带患者说 / 日期标注
+
+#### Scenario: 显式召回标注
+- **WHEN** 本回合走显式召回
+- **THEN** 对应行 MUST 带「您上次提过」，且 MUST NOT 超过 top-3 / 120 token
 
 ### Requirement: 回合内召回不阻塞
 
@@ -255,3 +287,51 @@
 
 - **WHEN** 一个回合既没有读数也没有对应 `facts`
 - **THEN** `ask_no` 不变，只累加该问的缺失计数
+
+### Requirement: 温度输入输出进 manifest
+
+每个有组装的成功回合 MUST 在 `context_manifest.dropped` 记 `warmth`：`tier`、`target`、`prev_tier`、`inputs`（情绪 / 底色 / 关系 / 场景 / 风险）与 `explicit_recall`；同时 MUST 保留 `warmth_tier` 供回放与调试台读取。闸门短路回合没有组装，MUST 在返回值与 `session_memory.warmth_tier` 记 T0。回放 MUST 按 manifest 的档位重建 `P1`，MUST NOT 按重放当天的情绪重算。
+
+#### Scenario: 回放按原档位
+- **WHEN** 回放一个 `warmth.tier=2` 的回合
+- **THEN** 重算的 `P1` MUST 用 `warmth.t2`，`pack_hash` 与当时一致
+
+#### Scenario: 闸门回合可见 T0
+- **WHEN** 闸门命中短路
+- **THEN** 回合返回值 MUST 带 `warmth_tier=0`，`session_memory.warmth_tier` MUST 被置 0
+
+### Requirement: 状态前后值进 manifest
+
+每个有组装的成功回合 MUST 在 `context_manifest.dropped` 记 `affect_before`（回落后的注入值）、`affect_after`（调整后或同前）、`drift_hours`、`delta`（实际接受的部分）、`clamp_reason`、`strong_emotion` 与 `affect_version`。没有调整时 `delta` MUST 为空且 `affect_after` MUST 等于 `affect_before`。读状态失败时 MUST 用 `baseline` 并记 `affect_unavailable`。
+
+#### Scenario: 调整回合
+- **WHEN** 本回合接受了 `comfort=-0.1`
+- **THEN** manifest MUST 同时给出前后值与 `delta.comfort=-0.1`
+
+#### Scenario: 只读回合
+- **WHEN** 本回合没有 `affect_delta`
+- **THEN** `delta` MUST 为空对象，`affect_after` MUST 等于 `affect_before`
+
+### Requirement: 取数段计时与编排记录
+
+`runToolLoop` MUST 在组装前完成一次快照与并行取数，并把取数总耗时记进返回的 `timings.prefetch_ms`。`context_manifest.dropped` MUST 增 `orchestration` 块，含：四路去向（`routes`）、失败来源（`failures`）、取数耗时（`took_ms`）、素材池状态（`life_pool`：是否注入、候选数、原因）与缓存断点摘要（`cache_breakpoint.after` / `prefix_hash`）。旧回合缺少该块时回放 MUST 视为「未编排」，MUST NOT 影响 `pack_hash` 重算。
+
+#### Scenario: 常规回合
+- **WHEN** 一个常规回合完成
+- **THEN** 返回 MUST 含 `timings.prefetch_ms`，manifest MUST 含 `orchestration.routes` 与 `orchestration.took_ms`
+
+#### Scenario: 旧回合回放
+- **WHEN** 回放一个没有 `orchestration` 块的回合
+- **THEN** 回放 MUST 正常重建 `pack_hash`，MUST NOT 因缺块失败
+
+### Requirement: 取数降级口径
+
+取数段任一路失败 MUST 只降级该路：记忆失败 MUST 记 `recall_failed` 并空召回；状态失败 MUST 回中间态并记 `affect_unavailable`，温度上限按中间态；温度估档失败 MUST 回 T1 并记 `warmth_failed`；情绪线索缺失 MUST NOT 猜。降级 MUST NOT 改变 `P2` / `P3` 或任何临床内容，MUST NOT 新增模型调用。
+
+#### Scenario: 记忆坏少一层上下文
+- **WHEN** 记忆召回抛错
+- **THEN** 本回合 MUST 无 `P12` 内容，notes MUST 含 `recall_failed`，回复 MUST 正常产出
+
+#### Scenario: 状态坏回中间态
+- **WHEN** 读状态抛错
+- **THEN** `P14` MUST 用中间态渲染，档位 MUST 不超过状态上限

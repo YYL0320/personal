@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { loadConfig, ConfigError, listConditions, DEFAULT_CONFIG_DIR } from '../config.mjs';
-import { buildV2Pack, renderV2Messages, compactToolMessages, V2_VERSION } from '../prompt.mjs';
+import { buildV2Pack, renderV2Messages, compactToolMessages, V2_VERSION, FALLBACK_LINE } from '../prompt.mjs';
 
 const T0 = 1_700_000_000_000;
 const cfg = loadConfig();
@@ -88,17 +88,23 @@ test('3.1 config 最小集：六个槽都有非空内容', () => {
   }
 });
 
-test('3.1 缺文件 / 缺字段：启动就报错，不带空槽', () => {
+test('3.1 缺文件 / 缺字段：人设可降级，guardrails 仍启动就报错', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cfg-'));
   try {
     mkdirSync(join(dir, 'conditions'));
-    assert.throws(() => loadConfig({ dir }), (e) => e instanceof ConfigError && /persona\.json/.test(e.message));
+    copyFileSync(join(DEFAULT_CONFIG_DIR, 'guardrails.json'), join(dir, 'guardrails.json'));
+    copyFileSync(join(DEFAULT_CONFIG_DIR, 'conditions', 'hypertension.json'), join(dir, 'conditions', 'hypertension.json'));
+    let got = loadConfig({ dir, persona_snapshot: false });
+    assert.equal(got.persona.kind, 'builtin');
+    assert.ok(got.persona.degraded.includes('persona_missing'));
 
     writeFileSync(join(dir, 'persona.json'), JSON.stringify({ name: 'x', role: 'y' }));
-    assert.throws(() => loadConfig({ dir }), (e) => /address|style/.test(e.message));
+    got = loadConfig({ dir, persona_snapshot: false });
+    assert.equal(got.persona.kind, 'builtin');
 
     writeFileSync(join(dir, 'persona.json'), JSON.stringify({ name: 'x', role: 'y', address: '您', style: ['短'] }));
-    assert.throws(() => loadConfig({ dir }), (e) => /guardrails\.json/.test(e.message));
+    rmSync(join(dir, 'guardrails.json'));
+    assert.throws(() => loadConfig({ dir, persona_snapshot: false }), (e) => e instanceof ConfigError && /guardrails\.json/.test(e.message));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -253,4 +259,28 @@ test('P13 证据台账：只放之前回合的 id/判决/快照，去重、空�
   const without = buildV2Pack({ ...base });
   assert.equal(without.slots.find((s) => s.id === 'P13').content, '');
   assert.notEqual(pack.pack_hash, without.pack_hash, '台账变化必须改变 hash');
+});
+
+test('P6 历史过滤兜底句：患者原话保留，系统兜底不喂回模型（防复读）', () => {
+  const turns = [
+    { turn_no: 1, patient_text: '血压130/80', spoken_text: '好的，我记一下：高压 130，低压 80。', error_code: null },
+    { turn_no: 2, patient_text: '不咸，活动多，睡得好', spoken_text: FALLBACK_LINE, error_code: 'llm_failed' },
+    { turn_no: 3, patient_text: '我还想继续聊', spoken_text: cfg.guardrails.fallback.ungrounded, error_code: null },
+    { turn_no: 4, patient_text: '我没有问你问题', spoken_text: '好的，那您想聊什么？', error_code: null },
+  ];
+  const pack = buildV2Pack({ ...base, turns });
+  const p6 = pack.slots.find((s) => s.id === 'P6').content;
+  assert.match(p6, /患者：不咸，活动多，睡得好/);
+  assert.match(p6, /患者：我还想继续聊/);
+  assert.match(p6, /医生（已播）：好的，那您想聊什么？/);
+  assert.equal(p6.includes(FALLBACK_LINE), false, '兜底句不该留在 P6 历史里');
+  assert.equal(p6.includes(cfg.guardrails.fallback.ungrounded), false, '配置里的兜底句也不该留在 P6 里');
+
+  const messages = renderV2Messages(pack, { turns, patient_text: '今天天气怎么样' });
+  const assistantTexts = messages.filter((m) => m.role === 'assistant').map((m) => m.content);
+  assert.deepEqual(assistantTexts, ['好的，我记一下：高压 130，低压 80。', '好的，那您想聊什么？']);
+  assert.deepEqual(
+    messages.filter((m) => m.role === 'user').map((m) => m.content),
+    ['血压130/80', '不咸，活动多，睡得好', '我还想继续聊', '我没有问你问题', '今天天气怎么样']
+  );
 });

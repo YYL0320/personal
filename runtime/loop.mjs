@@ -5,14 +5,17 @@
 //
 // 不在这里做的事（步骤 0 的登记缺口）：闸门 1/2、开场白、30 分钟编排、真实 ASR/TTS。
 
-import { buildLegacyPack, renderLegacyMessages, summarizePack, buildV2Pack, renderV2Messages, compactToolMessages } from './prompt.mjs';
+import { buildLegacyPack, renderLegacyMessages, summarizePack, buildV2Pack, renderV2Messages, compactToolMessages, FALLBACK_LINE } from './prompt.mjs';
 import { getFlowState, advanceFlow } from './flow.mjs';
 import { gateAnswer } from '../gates/selfcheck.mjs';
 import { buildToolResultMessages } from './transport.mjs';
 import { createBudget } from './budget.mjs';
-import { recallMemory, recallMemorySemantic, resolveRecall, resolveSemantic, updateRollingSummary, MEMORY_POLICY_VERSION } from './memory.mjs';
+import { resolveRecall, resolveSemantic, updateRollingSummary } from './memory.mjs';
+import { applyAffectDelta } from './affect.mjs';
+import { takeTurnSnapshot, prefetchTurnContext } from './orchestrate.mjs';
+import { createOutbox, registerPostTurnHandlers } from './outbox.mjs';
 
-export const FALLBACK_LINE = '这个问题我把握不大，建议您问一下给您看病的医生。';
+export { FALLBACK_LINE };
 
 /** 闸门 4（`gates/selfcheck.mjs`）：剂量 / 阈值 / 诊断结论，带引用时可放行。 */
 export function a9Selfcheck(text, fallback = FALLBACK_LINE, citations = []) {
@@ -388,6 +391,12 @@ export async function runToolLoop(opts = {}) {
   if (screened?.hit) {
     const gateCode = screened.kind === 'conflict' ? 'gate_conflict' : 'gate_emergency';
     const gatedText = screened.speech ?? guardrails?.fallback?.ungrounded ?? FALLBACK_LINE;
+    // 风险优先：闸门命中一律 T0（`M009` §5.9）；没有组装，只把档位记进会话与返回值
+    try {
+      store.saveSessionMemory?.(session.id, { warmth_tier: 0 });
+    } catch {
+      /* 记不上档位也不影响兜底话术 */
+    }
     const commit = store.commitTurn({
       session_id: session.id,
       turn_no: turnNo,
@@ -410,6 +419,7 @@ export async function runToolLoop(opts = {}) {
       error_code: gateCode,
       end_reason: 'gate',
       aborted: false,
+      warmth_tier: 0,
       notes: ['gate_short_circuit'],
       tool_calls: [],
       model_calls: [],
@@ -455,64 +465,70 @@ export async function runToolLoop(opts = {}) {
     };
   }
 
-  // ── A7′ 组装 ─────────────────────────────────────────────────────────
-  const transcript = store.getTranscript(session.id);
-  const recent = store
-    .recentTurns(session.id, 6, { before_turn_no: turnNo })
-    .map((t) => ({ ...t, patient_text: transcript.find((x) => x.turn_no === t.turn_no)?.patient_text ?? null }));
-  const profile = store.listProfile(session.patient_id);
-  const sm = store.getSessionMemory(session.id);
+  // ── A7′ 取数段（`M011` §6.10 / `turn-orchestration`）：一次快照 + 并行本地取数 ──
+  //
+  // 顺序固定：快照（每路只读一次，R11）→ 并行（记忆召回 / 状态回落 / 情绪 / 素材候选）
+  // → 汇合后定温度。每路失败只降级该路，不阻塞说话（A22）。
+  const snapshot = takeTurnSnapshot({ store, session, sessionRow, turnNo, log });
+  const transcript = snapshot.transcript;
+  const recent = snapshot.recent;
+  const profile = snapshot.profile;
+  const sm = snapshot.sessionMemory;
   const agenda = { next_agenda: sm?.next_agenda ?? sessionRow.next_agenda, pending: profile.filter((p) => p.needs_confirm) };
-  const unlandedWrites = typeof store.listUnlandedWrites === 'function' ? store.listUnlandedWrites() : [];
+  const unlandedWrites = snapshot.unlandedWrites;
 
-  // ── C5 长期记忆召回（`M009` §5.4）：程序注入，失败不阻塞说话 ──────────
   // P7 会渲染的画像片段不再进 P12：同一事实说两遍只是浪费 token。
   const l0Profile = profile.filter((p) => p.layer === 'L0');
   const restProfile = profile.filter((p) => p.layer !== 'L0').slice(0, 8);
   const renderedProfileIds = [...l0Profile, ...restProfile].map((p) => p.id);
-  let memory = {
-    recalled: [],
-    dropped: [],
-    gate: { pass: false, reasons: [] },
-    snapshot: '',
-    took_ms: 0,
-    tokens: 0,
-    policy_version: MEMORY_POLICY_VERSION,
-  };
-  if (resolveRecall(opts.memory_recall)) {
-    try {
-      // 语义路默认关；`MEMORY_SEMANTIC=1` 时才准备 embedder，起不来就退回词面（记 note）
-      const wantSemantic = resolveSemantic(opts.memory_semantic);
-      let embedder = null;
-      if (wantSemantic) {
-        embedder = opts.memory_embedder ?? (await defaultEmbedder());
-        if (!embedder && !opts.memory_embedder) notes.push('memory_semantic_unavailable');
-      }
-      const recallOpts = {
-        store,
-        patient_id: sessionRow.patient_id,
-        text: patient_text,
-        intent,
-        agenda: agenda.next_agenda ?? null,
-        profile,
-        excludeIds: renderedProfileIds,
-        turn_no: turnNo,
-        now,
-      };
-      memory = wantSemantic ? await recallMemorySemantic({ ...recallOpts, embedder }) : recallMemory(recallOpts);
-      log('memory', {
-        gate: memory.gate,
-        recalled: memory.recalled.map((m) => m.id),
-        snapshot: memory.snapshot,
-        took_ms: memory.took_ms,
-        semantic: memory.semantic ?? null,
-      });
-    } catch (e) {
-      // 记忆坏了只少一层上下文，不能让她不说话（`M009` §6.6）
-      notes.push('memory_unavailable');
-      log('memory_error', { message: e?.message ?? String(e) });
-    }
+
+  const prefetch = await prefetchTurnContext({
+    store,
+    snapshot,
+    patient_text,
+    intent,
+    window: windowName,
+    config,
+    now,
+    log,
+    embedderFactory: defaultEmbedder,
+    recall: {
+      enabled: resolveRecall(opts.memory_recall),
+      semantic: resolveSemantic(opts.memory_semantic),
+      embedder: opts.memory_embedder ?? null,
+      patient_id: sessionRow.patient_id,
+      agenda: agenda.next_agenda ?? null,
+      excludeIds: renderedProfileIds,
+      turn_no: turnNo,
+    },
+  });
+  notes.push(...prefetch.notes);
+  // 快照某一源读失败：只少一层，不阻塞；单独标出来便于回放与自检
+  if (snapshot.failures.length) {
+    notes.push('snapshot_degraded');
+    log('snapshot_degraded', { failures: snapshot.failures });
   }
+
+  const memory = prefetch.memory;
+  if (prefetch.routes.memory !== 'disabled') {
+    log('memory', {
+      gate: memory.gate,
+      recalled: memory.recalled.map((m) => m.id),
+      snapshot: memory.snapshot,
+      took_ms: prefetch.route_ms.memory ?? null,
+      semantic: memory.semantic ?? null,
+    });
+  }
+  // 记忆坏了只少一层上下文，不能让她不说话（`M009` §6.6 / `M011` §6.10.7）
+  if (prefetch.failures.includes('memory')) notes.push('recall_failed');
+
+  // 她的状态：读时回落、不写库；读不到回基础态（`M011` §6.9）
+  const affectBefore = prefetch.affect;
+  const affectDegraded = config?.affect?.degraded?.length ? config.affect.degraded : null;
+  if (snapshot.failures.includes('affect') || prefetch.failures.includes('affect')) notes.push('affect_unavailable');
+
+  // 温度估档（`M009` §5.9 / `M011` §6.7）：程序定档，已含状态上限与情绪底色
+  const warmth = prefetch.warmth;
 
   // 任务卡（`M009` §4.3 / C1）：这一问问什么由病种配置给（`ask_sequence[ask_no-1]`），
   // 推进由 `runtime/flow.mjs` 按证据算，模型不能改 `ask_no`。
@@ -552,13 +568,10 @@ export async function runToolLoop(opts = {}) {
     : visible.map((t) => ({ type: t.type, function: { name: t.function.name, description: t.function.description, parameters: t.function.parameters } }));
   const allowedNames = requestTools.map((t) => t.function.name);
 
-  // P13 只放「当前回合之前」的台账（`evidence-ledger` design D2）：当轮结果在 tool 消息里
-  const evidenceLedger =
-    typeof store.listEvidence === 'function' ? store.listEvidence(sessionRow.id, { before_turn_no: turnNo, limit: 12 }) : [];
-
-  // P5 的摘要优先取会话记忆的滚动摘要（`M009` C4）；旧数据回退 `sessions.summary_text`
-  const rollingSummary =
-    store.getSessionMemory?.(sessionRow.id)?.rolling_summary ?? sessionRow.summary_text ?? null;
+  // P13 只放「当前回合之前」的台账（`evidence-ledger` design D2）：当轮结果在 tool 消息里；
+  // 台账与滚动摘要都取自回合快照，不在这里回库（R11：同回合只取一次快照）。
+  const evidenceLedger = snapshot.evidence;
+  const rollingSummary = snapshot.rollingSummary;
 
   const packInput = (extra = {}) => ({
     persona: config?.persona,
@@ -578,6 +591,10 @@ export async function runToolLoop(opts = {}) {
     evidence: evidenceLedger,
     model: transport.model ?? null,
     registry_version: opts.registry_version ?? config?.version ?? null,
+    warmth_tier: opts.warmth_tier ?? warmth.tier,
+    // 状态注入（`M011` §6.9.6）：回落后的值，进 P14
+    affect: affectBefore,
+    affect_version: config?.affect?.version ?? null,
     compaction: extra.compaction ?? markers,
     minutes,
     now: t0,
@@ -595,6 +612,8 @@ export async function runToolLoop(opts = {}) {
   let grounded = false;
   let finalText = '';
   let endReason = 'speak';
+  // 模型可选提议的状态增量（`M011` §6.9.2）：transport 透传 `message.affect_delta`，同回合取最后一次
+  let affectProposal = null;
   let toolRounds = 0;
   let aborted = false;
 
@@ -684,6 +703,10 @@ export async function runToolLoop(opts = {}) {
     }
 
     const r = res.r;
+    // 状态提议：供应商支持结构化输出时透传；没有就保持 null，不猜
+    if (r.message?.affect_delta && typeof r.message.affect_delta === 'object') {
+      affectProposal = r.message.affect_delta;
+    }
     // F22：响应回来时回合可能已经被打断（`turnId` 变了），这一份不再使用
     if (!isActive()) {
       aborted = true;
@@ -858,6 +881,43 @@ export async function runToolLoop(opts = {}) {
     usage: mergeUsage(modelCalls),
     tool_calls: audits,
   });
+  // ── 状态调整（`M011` §6.9.2）：模型可选提议，程序量化 / 上限 / 夹紧；落库走 outbox ──
+  let affectWrite = null;
+  let affectResult = {
+    applied: false,
+    before: { ...affectBefore },
+    after: { ...affectBefore },
+    delta: {},
+    clamp_reason: null,
+    strong_emotion: false,
+    dropped: [],
+  };
+  try {
+    const strongEmotion = warmth.inputs?.emotion?.intensity === '强';
+    affectResult = applyAffectDelta({
+      state: affectBefore,
+      delta: opts.affect_delta ?? affectProposal ?? null,
+      cfg: config?.affect,
+      strongEmotion,
+      at: now(),
+      turnId: turn.id,
+    });
+    if (affectResult.applied) {
+      // 落库走 outbox（`M011` §6.10.5）：算完即记，写失败不回滚回复
+      affectWrite = {
+        patient_id: sessionRow.patient_id,
+        comfort: affectResult.after.comfort,
+        energy: affectResult.after.energy,
+        turn_id: turn.id,
+        reason: 'affect_adjust',
+        at: now(),
+      };
+    }
+  } catch (e) {
+    notes.push('affect_write_failed');
+    log('affect_error', { message: e?.message ?? String(e) });
+  }
+
   if (typeof store.appendContextManifest === 'function') {
     store.appendContextManifest({
       turn_id: turn.id,
@@ -872,6 +932,30 @@ export async function runToolLoop(opts = {}) {
         summary: rollingSummary,
         // A7 组装时看到的画像快照：回合内写入的事实不该让回放 hash 漂移（D6）
         profile_ids: profile.map((p) => p.id),
+        // 人设版本与片段（`M011` §6.5）：回放按版本取快照，不用今天的人设替换旧回合
+        persona_version: pack.persona?.version ?? null,
+        fragment_ids: pack.persona?.fragment_ids ?? [],
+        persona_degraded: pack.persona?.degraded ?? [],
+        persona_fragment_missing: pack.persona?.missing ?? [],
+        warmth_tier: pack.persona?.warmth_tier ?? null,
+        // 温度输入与输出（`M009` §5.9）：回放按这里记的档位，不按重放当天的情绪重算
+        warmth: {
+          tier: warmth.tier,
+          target: warmth.target,
+          prev_tier: warmth.prev_tier ?? null,
+          inputs: warmth.inputs ?? {},
+          notes: warmth.notes ?? [],
+          explicit_recall: Boolean(memory.explicit),
+        },
+        // 她自己的状态（`M011` §6.9.5）：前后值、回落小时数与夹紧原因，回放按记录重建 P14
+        affect_before: affectBefore,
+        affect_after: affectResult.after,
+        drift_hours: config?.affect?.drift_hours ?? 2,
+        delta: affectResult.delta,
+        clamp_reason: affectResult.clamp_reason,
+        strong_emotion: affectResult.strong_emotion,
+        affect_version: config?.affect?.version ?? null,
+        ...(affectDegraded ? { affect_degraded: affectDegraded } : {}),
         memory: {
           gate: memory.gate,
           recalled_ids: memory.recalled.map((m) => m.id),
@@ -882,10 +966,62 @@ export async function runToolLoop(opts = {}) {
           policy_version: memory.policy_version ?? null,
           tokens: memory.tokens,
         },
+        // 编排记录（`M011` §6.10 / `turn-orchestration`）：四路去向、失败来源、取数耗时、
+        // 素材池状态与缓存断点。回放不依赖它，但能区分「编排降级」与「内容变化」。
+        orchestration: {
+          routes: prefetch.routes,
+          failures: prefetch.failures,
+          took_ms: prefetch.took_ms,
+          route_ms: prefetch.route_ms,
+          snapshot_reads: snapshot.reads,
+          life_pool: prefetch.lifePool,
+          cache_breakpoint: {
+            after: pack.cache_breakpoint?.after ?? null,
+            prefix_hash: pack.cache_breakpoint?.prefix_hash ?? null,
+            supported: pack.cache_breakpoint?.supported ?? false,
+          },
+        },
       },
     });
   }
   store.appendTranscript(session.id, { turn_no: turnNo, patient_text, at: t0 });
+
+  // ── 回合后写入（`M011` §6.10.5）：先落 outbox，再写记忆 / 状态 / 温度档 ──
+  //
+  // 写失败重试 ≤3 次后记 `write_failed`；不回滚已提交回合、不改已发出的回复。
+  // 打断的回合不写 `quote` / `feeling`：半句话不入库（§6.10.4）。
+  const outbox = opts.outbox ?? createOutbox({ store, now, log });
+  registerPostTurnHandlers(outbox, { store, now, log });
+  if (affectWrite) {
+    outbox.enqueue({ session_id: session.id, turn_no: turnNo, kind: 'affect_state', payload: affectWrite });
+  }
+  outbox.enqueue({
+    session_id: session.id,
+    turn_no: turnNo,
+    kind: 'warmth_tier',
+    payload: { session_id: session.id, warmth_tier: warmth.tier },
+  });
+  if (!aborted) {
+    outbox.enqueue({
+      session_id: session.id,
+      turn_no: turnNo,
+      kind: 'humane_memory',
+      payload: {
+        patient_id: sessionRow.patient_id,
+        session_id: session.id,
+        turn_id: turn.id,
+        text: patient_text,
+        at: now(),
+      },
+    });
+  } else {
+    notes.push('outbox_cancelled');
+  }
+  // 本地 SQLite 写入是毫秒级：回合末等它落完，只为让下一回合召回看得到本回合写入；
+  // 真正后台异步留 v2 与 sleep-time 巩固一起做。
+  const outboxStats = outbox.flush();
+  if (outboxStats.failed) notes.push('write_failed');
+
   // 滚动摘要：每 8 轮更新一次（`M009` C4）；失败不影响回合
   if (turnNo % 8 === 0) {
     try {
@@ -916,6 +1052,7 @@ export async function runToolLoop(opts = {}) {
     end_reason: endReason,
     aborted,
     ungrounded,
+    warmth_tier: warmth.tier,
     pack_hash: pack.pack_hash,
     pack_summary: {
       version: pack.version,
@@ -930,7 +1067,18 @@ export async function runToolLoop(opts = {}) {
     refills,
     budget: budget.snapshot(),
     notes,
+    // 编排记录（`M011` §6.10）：四路去向与本地取数耗时，供调试台与验收读
+    orchestration: {
+      routes: prefetch.routes,
+      failures: prefetch.failures,
+      took_ms: prefetch.took_ms,
+      life_pool: prefetch.lifePool,
+      cache_breakpoint: pack.cache_breakpoint ?? null,
+      outbox: outboxStats,
+    },
     timings: {
+      // 取数段：端点后本地并行的总耗时（A22 的 p95 就看这个）
+      prefetch_ms: prefetch.took_ms,
       first_model_response_ms: firstResponseAt == null ? null : firstResponseAt - t0,
       total_ms: totalMs,
       wall_ms: budget.elapsedMs(),

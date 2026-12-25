@@ -122,6 +122,8 @@ export function createTransport(opts = {}) {
         tool_calls: normalizeToolCalls(m.tool_calls),
         // thinking 关掉时不会有 reasoning_content；留着只为万一被误开时能看见
         reasoning_content: m.reasoning_content ?? null,
+        // 状态提议（`M011` §6.9.2）：供应商支持结构化输出时透传，字段校验由 runtime/affect.mjs 做
+        ...(m.affect_delta && typeof m.affect_delta === 'object' ? { affect_delta: m.affect_delta } : {}),
       },
       finish_reason: choice.finish_reason ?? null,
       usage: json.usage ?? null,

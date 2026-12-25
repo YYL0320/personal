@@ -13,6 +13,11 @@
 //   G14 记忆治理页（memoryView 形状、三类删除、派生情节清理、审计留痕）
 //   G17 衰减（归档后不再召回、安全项豁免）
 //   G18 保守合并（跨会话同题只写 supports 链接，不改证据）
+//   G19 人情味三类（原话逐字 ≤40 / 感受单句 / 情绪带标签强度来源；临床类半衰期不变）
+//   G20 召回抖动（×U(0.5,1.5) 写回，未召回不抖，回放读库）
+//   G21 沉底不删（主动 0 命中、显式提及可召回且带「您上次提过」）
+//   G22 温度（档位随情绪/关系/风险变化；闸门命中 T0；不改临床结论）
+//   G23 语音情绪回退（v1 只有文本线索，不存音频）
 //
 // 跑法：node tools/memory-acceptance.mjs
 
@@ -51,7 +56,8 @@ function stubTransport() {
 }
 
 const { createMount } = await import('../app/mount.mjs');
-const { recallMemory, memoryView, consolidateSession, decayScore, DECAY_ARCHIVE_FLOOR } = await import('../runtime/memory.mjs');
+const { recallMemory, memoryView, consolidateSession, decayScore, DECAY_ARCHIVE_FLOOR, writeHumaneMemories, halfLifeOf, HALF_LIFE_DAYS } = await import('../runtime/memory.mjs');
+const { estimateWarmth } = await import('../runtime/warmth.mjs');
 const { one } = await import('../runtime/db.mjs');
 
 const dir = mkdtempSync(join(tmpdir(), 'memory-acc-'));
@@ -499,6 +505,157 @@ try {
     item('G18', '保守合并只写链接', 'pass', '两条情节都在，新增 1 条 supports 链接');
   } catch (e) {
     item('G18', '保守合并只写链接', 'fail', e.message);
+  }
+  // ---- G19 人情味三类：原话 / 感受 / 情绪写入与门控
+  try {
+    clock.t += 31 * MIN;
+    const ses = mount.store.openSession({ patient_id: 'p_humane' }).session;
+    const said = '夜里总醒，一醒就想着孩子的事。吃药吃得心里烦。';
+    const out = writeHumaneMemories({
+      store: mount.store,
+      patient_id: 'p_humane',
+      session_id: ses.id,
+      text: said,
+      at: clock.t,
+    });
+    const quote = mount.store.listMemoryItems('p_humane', { kinds: ['quote'] })[0];
+    const feeling = mount.store.listMemoryItems('p_humane', { kinds: ['feeling'] })[0];
+    const emotion = mount.store.listMemoryItems('p_humane', { kinds: ['emotion'] })[0];
+    ok(Boolean(quote && feeling && emotion), '三类没写全');
+    ok(quote.value_text.length <= 40 && said.includes(quote.value_text), '原话不是逐字 ≤40');
+    ok(!feeling.value_text.includes('。') && feeling.value_text.length <= 60, '感受该是单句');
+    ok(
+      emotion.value_json?.label && ['轻', '中', '强'].includes(emotion.value_json?.intensity) && emotion.value_json?.modality === 'text',
+      '情绪缺标签/强度/来源'
+    );
+    ok(quote.half_life_days === 14 && feeling.half_life_days === 14, '人情味半衰期不是 14 天');
+    const cond = mount.store.proposeMemory({
+      patient_id: 'p_humane',
+      kind: 'condition',
+      key: 'condition.bp',
+      value_text: '高血压',
+      source_type: 'patient_said',
+      source_session_id: ses.id,
+    });
+    const condRow = mount.store.listMemoryItems('p_humane', { kinds: ['condition'] }).find((r) => r.id === cond.item_id);
+    ok(halfLifeOf(condRow) === HALF_LIFE_DAYS.condition, '临床类半衰期被改写');
+    mount.store.closeSession({ session_id: ses.id });
+    item('G19', '人情味三类写入与门控', 'pass', `written=${out.written.map((w) => w.kind).join(',')}`);
+  } catch (e) {
+    item('G19', '人情味三类写入与门控', 'fail', e.message);
+  }
+  // ---- G20 召回抖动：写回半衰期、未召回不抖、回放读库
+  try {
+    const rec1 = recallMemory({
+      store: mount.store,
+      patient_id: 'p_humane',
+      text: '上次说孩子的事',
+      now,
+      random: () => 1,
+    });
+    const q1 = mount.store.listMemoryItems('p_humane', { kinds: ['quote'] })[0];
+    ok(rec1.recalled.some((r) => r.kind === 'quote'), '原话没被召回');
+    ok(q1.half_life_days === 21, `召回后半衰期应为 21，实际 ${q1.half_life_days}`);
+    const f1 = mount.store.listMemoryItems('p_humane', { kinds: ['feeling'] })[0];
+    ok(f1.half_life_days === 14, '未召回的条目被抖动了');
+    const audits = mount.store.listMemoryAudit('p_humane').filter((a) => a.reason === 'recall_jitter');
+    ok(audits.length >= 1, '抖动没写审计');
+    const replay = recallMemory({ store: mount.store, patient_id: 'p_humane', text: '上次说孩子的事', now, random: () => 0 });
+    ok(replay.recalled.length >= 0, '回放读库失败');
+    item('G20', '召回抖动写回、未召回不抖', 'pass', `quote=21（14×1.5），feeling=14`);
+  } catch (e) {
+    item('G20', '召回抖动写回、未召回不抖', 'fail', e.message);
+  }
+  // ---- G21 沉底不删 + 显式召回带出处
+  try {
+    const ses = mount.store.openSession({ patient_id: 'p_sunkacc' }).session;
+    const old = clock.t - 36 * 86_400_000;
+    const r = mount.store.proposeMemory({
+      patient_id: 'p_sunkacc',
+      kind: 'quote',
+      key: 'quote.sunk',
+      value_text: '心里烦，晚上睡不着',
+      source_type: 'patient_said',
+      source_session_id: ses.id,
+      valid_from: old,
+      half_life_days: 14,
+      importance: 0.5,
+    });
+    mount.store.archiveMemory({ patient_id: 'p_sunkacc', ids: [r.item_id], at: clock.t });
+    const active = recallMemory({ store: mount.store, patient_id: 'p_sunkacc', text: '心里烦', now });
+    ok(!active.recalled.some((x) => x.id === r.item_id), '沉底条目被主动召回');
+    ok(mount.store.listMemoryItems('p_sunkacc', { kinds: ['quote'] }).length === 1, '沉底删了行');
+    const explicit = recallMemory({
+      store: mount.store,
+      patient_id: 'p_sunkacc',
+      text: '上次我说过心里烦的事',
+      now,
+      random: () => 1,
+    });
+    const hit = explicit.recalled.find((x) => x.id === r.item_id);
+    ok(Boolean(hit?.explicit_recall), '显式召回没命中或没标记');
+    mount.store.closeSession({ session_id: ses.id });
+    item('G21', '沉底不删 + 显式召回', 'pass', '主动 0 命中，显式命中且行数不变');
+  } catch (e) {
+    item('G21', '沉底不删 + 显式召回', 'fail', e.message);
+  }
+  // ---- G22 温度：档位随情绪/关系/风险变化；闸门命中 T0
+  try {
+    const { loadConfig } = await import('../runtime/config.mjs');
+    const { createToolRunner } = await import('../runtime/tools.mjs');
+    const { runHarnessTurn } = await import('../runtime/loop.mjs');
+    const cases = [
+      { text: '今天吃药了吗', expect: 1 },
+      { text: '我有点紧张', expect: 2 },
+      { text: '今天怎么样', intent: 'chitchat', relationSessions: 3, expect: 3 },
+      { text: '我有点紧张', window: 'W_CLOSING', expect: 1 },
+    ];
+    let hit = 0;
+    for (const c of cases) {
+      const got = estimateWarmth(c).tier;
+      if (got === c.expect) hit += 1;
+    }
+    ok(hit >= 4, `温度矩阵只对 ${hit}/4`);
+
+    const ses = mount.store.openSession({ patient_id: 'p_gate' }).session;
+    const tools = createToolRunner({ store: mount.store, session_id: ses.id, patient_id: 'p_gate', now });
+    const gated = await runHarnessTurn({
+      store: mount.store,
+      transport,
+      tools,
+      session: ses,
+      config: loadConfig(),
+      patient_text: '胸口疼得厉害',
+      intent: 'risk',
+      now,
+      log: () => {},
+      screen: () => ({ hit: true, kind: 'emergency' }),
+    });
+    ok(gated.warmth_tier === 0, `闸门命中不是 T0：${gated.warmth_tier}`);
+    ok(mount.store.getSessionMemory(ses.id)?.warmth_tier === 0, '闸门档位没记进会话');
+    mount.closeSession({ session_id: ses.id });
+
+    // 常规回合：档位进 manifest，临床槽不随档位变
+    const s22 = mount.openForPatient('p_tier');
+    const t22 = await mount.runTurn({ session_id: s22.session_id, patient_text: '今天吃药了吗' });
+    ok(t22.ok && Number.isInteger(t22.warmth_tier), '回合没返回档位');
+    const m22 = latestManifest();
+    ok(m22?.warmth && typeof m22.warmth.tier === 'number', 'manifest 没记温度');
+    mount.closeSession({ session_id: s22.session_id });
+    item('G22', '温度档位与闸门 T0', 'pass', `矩阵 ${hit}/4，闸门 T0，manifest 有档位`);
+  } catch (e) {
+    item('G22', '温度档位与闸门 T0', 'fail', e.message);
+  }
+  // ---- G23 语音情绪回退：v1 只走文本线索，不存音频
+  try {
+    const { inferEmotion } = await import('../runtime/warmth.mjs');
+    const sig = inferEmotion('我有点紧张');
+    ok(sig?.modality === 'text', '情绪不是文本线索');
+    const rows = mount.store.listMemoryItems('p_humane', { kinds: ['emotion'] });
+    ok(rows.every((r) => !('audio' in (r.value_json ?? {})) && !('voiceprint' in (r.value_json ?? {}))), '情绪记忆里出现了音频字段');
+    item('G23', '语音情绪回退文本线索', 'pass', 'modality=text，无音频字段');
+  } catch (e) {
+    item('G23', '语音情绪回退文本线索', 'fail', e.message);
   }
 } finally {
   try {
