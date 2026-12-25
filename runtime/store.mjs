@@ -9,6 +9,7 @@
 // L1 的 `confidence` 由本模块按 `source_type` 赋值；L2 必带 `source_session_id`。
 
 import { createHash, randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import * as db from './db.mjs';
 
 export const SESSION_TTL_MS = 30 * 60 * 1000;
@@ -1453,6 +1454,470 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
       : db.all(h, 'SELECT * FROM outbox ORDER BY created_at, id');
   }
 
+  // -------------------------------------------------------------- 管理后台只读（`M012` §13.3）
+  //
+  // 后台只读聚合的 SQL 也留在本文件（单写者约束）：`app/admin` 只调 `runtime/admin.mjs`，
+  // 后者只调这里。列表一律 LIMIT/OFFSET，仪表盘一律带时间窗；不返回患者原话与 outbox 正文。
+
+  function getPatient(id) {
+    return db.one(h, 'SELECT * FROM patient WHERE id = ?', id);
+  }
+
+  /** 健康页患者库卡：文件大小、schema 版本、外键违规数（只读 PRAGMA）。 */
+  function dbHealth() {
+    let bytes = null;
+    try {
+      bytes = statSync(h.file).size;
+    } catch {
+      /* 文件句柄还在但取不到大小时给 null，不假装 0 */
+    }
+    const version = db.schemaVersion(h);
+    let fk = [];
+    try {
+      fk = db.all(h, 'PRAGMA foreign_key_check');
+    } catch {
+      fk = [];
+    }
+    return {
+      file: h.file,
+      bytes,
+      schema_version: version,
+      latest_version: db.latestVersion(),
+      fk_violations: fk.length,
+      applied: db.listApplied(h),
+    };
+  }
+
+  const PATIENT_SORTS = { last_session_at: 'last_session_at', talked_count: 'talked_count', patient_id: 'p.id' };
+
+  function listPatientsDetailed({ limit = 25, offset = 0, q = null, sort = 'last_session_at', order = 'desc' } = {}) {
+    const col = PATIENT_SORTS[sort] ?? PATIENT_SORTS.last_session_at;
+    const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+    const like = q ? `%${q}%` : null;
+    return db.all(
+      h,
+      `SELECT p.id, p.name, p.birth_year, p.created_at,
+              (SELECT MAX(s.started_at) FROM sessions s WHERE s.patient_id = p.id) AS last_session_at,
+              (SELECT COUNT(*) FROM sessions s WHERE s.patient_id = p.id AND s.turn_count > 0) AS talked_count,
+              (SELECT COUNT(*) FROM profile_items pi
+                WHERE pi.patient_id = p.id AND pi.status = 'pending_confirm') AS pending_confirm,
+              (SELECT COUNT(*) FROM memory_items mi
+                WHERE mi.patient_id = p.id AND mi.kind = 'open_loop'
+                  AND mi.status IN ('active','pending_confirm') AND mi.decay_at IS NULL) AS open_loops
+         FROM patient p
+        WHERE (? IS NULL OR p.id LIKE ? OR p.name LIKE ?)
+        ORDER BY ${col} ${dir}, p.id
+        LIMIT ? OFFSET ?`,
+      like,
+      like,
+      like,
+      limit,
+      offset
+    );
+  }
+
+  function countPatients({ q = null } = {}) {
+    const like = q ? `%${q}%` : null;
+    return db.one(h, 'SELECT COUNT(*) AS n FROM patient WHERE (? IS NULL OR id LIKE ? OR name LIKE ?)', like, like, like)?.n ?? 0;
+  }
+
+  function listConditions(patient_id) {
+    return db
+      .all(h, 'SELECT * FROM conditions WHERE patient_id = ? ORDER BY is_primary DESC, condition_code', patient_id)
+      .map((r) => ({ ...r, is_primary: !!r.is_primary }));
+  }
+
+  /** 患者列表一次取齐病种，避免逐个患者再查一次。 */
+  function listConditionsFor(ids = []) {
+    if (!Array.isArray(ids) || !ids.length) return [];
+    return db
+      .all(
+        h,
+        `SELECT * FROM conditions WHERE patient_id IN (${ids.map(() => '?').join(',')})
+          ORDER BY is_primary DESC, condition_code`,
+        ...ids
+      )
+      .map((r) => ({ ...r, is_primary: !!r.is_primary }));
+  }
+
+  /** 仪表盘记忆卡：跨患者汇总，口径同 `memoryCounts`。 */
+  function memoryTotals() {
+    const n = (sql) => db.one(h, sql)?.n ?? 0;
+    return {
+      profile: n("SELECT COUNT(*) AS n FROM profile_items WHERE status IN ('active','pending_confirm')"),
+      profile_pending: n("SELECT COUNT(*) AS n FROM profile_items WHERE status = 'pending_confirm'"),
+      memory: n(
+        "SELECT COUNT(*) AS n FROM memory_items WHERE status IN ('active','pending_confirm') AND decay_at IS NULL"
+      ),
+      memory_pending: n(
+        "SELECT COUNT(*) AS n FROM memory_items WHERE status = 'pending_confirm' AND decay_at IS NULL"
+      ),
+      decayed: n('SELECT COUNT(*) AS n FROM memory_items WHERE decay_at IS NOT NULL'),
+      events: n('SELECT COUNT(*) AS n FROM memory_events'),
+    };
+  }
+
+  function listFacts(patient_id, { limit = 200 } = {}) {
+    return db.all(h, 'SELECT * FROM facts WHERE patient_id = ? ORDER BY valid_from DESC, id LIMIT ?', patient_id, limit);
+  }
+
+  function listReadings(patient_id, { limit = 200 } = {}) {
+    return db
+      .all(h, 'SELECT * FROM readings WHERE patient_id = ? ORDER BY measured_at DESC, id LIMIT ?', patient_id, limit)
+      .map((r) => ({ ...r, confirmed: !!r.confirmed }));
+  }
+
+  /** 记忆卡片口径（`M012` §5.1）：活跃按 `status` + `decay_at IS NULL`，沉底按 `decay_at` 非空。 */
+  function memoryCounts(patient_id) {
+    const n = (sql, ...args) => db.one(h, sql, ...args)?.n ?? 0;
+    return {
+      profile: n(
+        "SELECT COUNT(*) AS n FROM profile_items WHERE patient_id = ? AND status IN ('active','pending_confirm')",
+        patient_id
+      ),
+      profile_pending: n(
+        "SELECT COUNT(*) AS n FROM profile_items WHERE patient_id = ? AND status = 'pending_confirm'",
+        patient_id
+      ),
+      memory: n(
+        "SELECT COUNT(*) AS n FROM memory_items WHERE patient_id = ? AND status IN ('active','pending_confirm') AND decay_at IS NULL",
+        patient_id
+      ),
+      memory_pending: n(
+        "SELECT COUNT(*) AS n FROM memory_items WHERE patient_id = ? AND status = 'pending_confirm' AND decay_at IS NULL",
+        patient_id
+      ),
+      decayed: n('SELECT COUNT(*) AS n FROM memory_items WHERE patient_id = ? AND decay_at IS NOT NULL', patient_id),
+      events: n('SELECT COUNT(*) AS n FROM memory_events WHERE patient_id = ?', patient_id),
+      open_loops: n(
+        "SELECT COUNT(*) AS n FROM memory_items WHERE patient_id = ? AND kind = 'open_loop' AND status IN ('active','pending_confirm') AND decay_at IS NULL",
+        patient_id
+      ),
+    };
+  }
+
+  const SESSION_SORTS = { started_at: 's.started_at', ended_at: 's.ended_at', turn_count: 's.turn_count' };
+  const LAST_VERDICT = '(SELECT t.verdict FROM turns t WHERE t.session_id = s.id ORDER BY t.turn_no DESC LIMIT 1)';
+  const LAST_ERROR = '(SELECT t.error_code FROM turns t WHERE t.session_id = s.id ORDER BY t.turn_no DESC LIMIT 1)';
+
+  /** 会话筛选条件：列表与计数共用一份，避免两处 where 漂移。 */
+  function sessionFilter(filter = {}) {
+    const w = [];
+    const a = [];
+    const { patient_id = null, status = null, from = null, to = null, has_turns = null, verdict = null,
+      error_code = null, ended_reason = null } = filter;
+    if (patient_id) {
+      w.push('s.patient_id = ?');
+      a.push(patient_id);
+    }
+    if (status) {
+      w.push('s.status = ?');
+      a.push(status);
+    }
+    if (from != null) {
+      w.push('s.started_at >= ?');
+      a.push(Number(from));
+    }
+    if (to != null) {
+      w.push('s.started_at < ?');
+      a.push(Number(to));
+    }
+    if (has_turns === true) w.push('s.turn_count > 0');
+    if (has_turns === false) w.push('s.turn_count = 0');
+    if (verdict) {
+      w.push(`${LAST_VERDICT} = ?`);
+      a.push(verdict);
+    }
+    if (error_code) {
+      w.push(`${LAST_ERROR} = ?`);
+      a.push(error_code);
+    }
+    if (ended_reason) {
+      w.push('s.ended_reason = ?');
+      a.push(ended_reason);
+    }
+    return { where: w.length ? `WHERE ${w.join(' AND ')}` : '', args: a };
+  }
+
+  function listSessionsFiltered({ limit = 25, offset = 0, sort = 'started_at', order = 'desc', ...filter } = {}) {
+    const { where, args } = sessionFilter(filter);
+    const col = SESSION_SORTS[sort] ?? SESSION_SORTS.started_at;
+    const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+    return db.all(
+      h,
+      `SELECT s.id, s.patient_id, p.name AS patient_name, s.started_at, s.ended_at, s.expires_at,
+              s.status, s.ended_reason, s.turn_count, s.query_privacy,
+              ${LAST_VERDICT} AS last_verdict, ${LAST_ERROR} AS last_error_code
+         FROM sessions s LEFT JOIN patient p ON p.id = s.patient_id
+         ${where}
+        ORDER BY ${col} ${dir}, s.id
+        LIMIT ? OFFSET ?`,
+      ...args,
+      limit,
+      offset
+    );
+  }
+
+  function countSessionsFiltered(filter = {}) {
+    const { where, args } = sessionFilter(filter);
+    return db.one(h, `SELECT COUNT(*) AS n FROM sessions s ${where}`, ...args)?.n ?? 0;
+  }
+
+  function listTurnsPaged({ session_id, limit = 25, offset = 0 } = {}) {
+    return db
+      .all(h, 'SELECT * FROM turns WHERE session_id = ? ORDER BY turn_no LIMIT ? OFFSET ?', session_id, limit, offset)
+      .map(hydrateTurn);
+  }
+
+  function countTurnsOf(session_id) {
+    return db.one(h, 'SELECT COUNT(*) AS n FROM turns WHERE session_id = ?', session_id)?.n ?? 0;
+  }
+
+  function listToolCalls(turn_id) {
+    return db.all(h, 'SELECT * FROM turn_tool_calls WHERE turn_id = ? ORDER BY seq', turn_id);
+  }
+
+  function getContextManifest(turn_id) {
+    const r = db.one(h, 'SELECT * FROM context_manifest WHERE turn_id = ? ORDER BY at DESC LIMIT 1', turn_id);
+    return r ? { ...r, dropped: unjson(r.dropped_json) } : null;
+  }
+
+  function listAllMemoryAudit({ limit = 25, offset = 0, patient_id = null } = {}) {
+    const where = patient_id ? 'WHERE patient_id = ?' : '';
+    const args = patient_id ? [patient_id] : [];
+    return db
+      .all(h, `SELECT * FROM memory_audit ${where} ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?`, ...args, limit, offset)
+      .map((r) => ({ ...r, memory_ids: unjson(r.memory_ids_json) ?? [] }));
+  }
+
+  function countAllMemoryAudit({ patient_id = null } = {}) {
+    const where = patient_id ? 'WHERE patient_id = ?' : '';
+    const args = patient_id ? [patient_id] : [];
+    return db.one(h, `SELECT COUNT(*) AS n FROM memory_audit ${where}`, ...args)?.n ?? 0;
+  }
+
+  /** outbox 列表：只给 kind 与计数，**不返回 `payload_json` 正文**（`M012` §11.1）。 */
+  function listOutboxPaged({ limit = 25, offset = 0, status = null, session_id = null } = {}) {
+    const w = [];
+    const a = [];
+    if (status) {
+      w.push('status = ?');
+      a.push(status);
+    }
+    if (session_id) {
+      w.push('session_id = ?');
+      a.push(session_id);
+    }
+    const where = w.length ? `WHERE ${w.join(' AND ')}` : '';
+    return db.all(
+      h,
+      `SELECT id, session_id, turn_no, kind, attempts, status, last_error, created_at, updated_at
+         FROM outbox ${where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
+      ...a,
+      limit,
+      offset
+    );
+  }
+
+  function countOutbox({ status = null, session_id = null } = {}) {
+    const w = [];
+    const a = [];
+    if (status) {
+      w.push('status = ?');
+      a.push(status);
+    }
+    if (session_id) {
+      w.push('session_id = ?');
+      a.push(session_id);
+    }
+    const where = w.length ? `WHERE ${w.join(' AND ')}` : '';
+    return db.one(h, `SELECT COUNT(*) AS n FROM outbox ${where}`, ...a)?.n ?? 0;
+  }
+
+  /** 仪表盘分母：新开会话按 `started_at`；回合按 `created_at`；两者窗口口径不同，调用方要分开标。 */
+  function dashboardCounts({ from, to }) {
+    const sessions = db.one(
+      h,
+      `SELECT COUNT(*) AS n, COUNT(DISTINCT patient_id) AS patients
+         FROM sessions WHERE started_at >= ? AND started_at < ?`,
+      from,
+      to
+    );
+    const withTurns = db.one(
+      h,
+      'SELECT COUNT(*) AS n FROM sessions WHERE started_at >= ? AND started_at < ? AND turn_count > 0',
+      from,
+      to
+    );
+    const turns = db.one(
+      h,
+      `SELECT COUNT(*) AS n,
+              SUM(CASE WHEN committed_at IS NOT NULL THEN 1 ELSE 0 END) AS committed,
+              SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS failures,
+              SUM(CASE WHEN interrupted = 1 THEN 1 ELSE 0 END) AS interrupted
+         FROM turns WHERE created_at >= ? AND created_at < ?`,
+      from,
+      to
+    );
+    return {
+      sessions: { new: sessions?.n ?? 0, with_turns: withTurns?.n ?? 0, patients: sessions?.patients ?? 0 },
+      turns: {
+        total: turns?.n ?? 0,
+        committed: turns?.committed ?? 0,
+        failures: turns?.failures ?? 0,
+        interrupted: turns?.interrupted ?? 0,
+      },
+    };
+  }
+
+  function dashboardVerdicts({ from, to }) {
+    return db.all(
+      h,
+      `SELECT verdict, COUNT(*) AS n FROM turns
+        WHERE created_at >= ? AND created_at < ? AND verdict IS NOT NULL
+        GROUP BY verdict ORDER BY n DESC`,
+      from,
+      to
+    );
+  }
+
+  /** 延迟样本：只取已提交且 `latency_ms` 非空的回合；分位数在调用方算。 */
+  function listTurnLatencies({ from, to, limit = 5000 } = {}) {
+    return db
+      .all(
+        h,
+        `SELECT latency_ms FROM turns
+          WHERE created_at >= ? AND created_at < ? AND latency_ms IS NOT NULL AND committed_at IS NOT NULL
+          ORDER BY created_at DESC LIMIT ?`,
+        from,
+        to,
+        limit
+      )
+      .map((r) => r.latency_ms);
+  }
+
+  /** 检索轨迹：回合级摘要，不是每次工具调用（`M012` §8.6）。 */
+  function traceFilter({ session_id = null, patient_id = null, verdict = null, has_results = null, from = null, to = null } = {}) {
+    const w = ['t.retrieval_json IS NOT NULL'];
+    const a = [];
+    if (session_id) {
+      w.push('t.session_id = ?');
+      a.push(session_id);
+    }
+    if (patient_id) {
+      w.push('s.patient_id = ?');
+      a.push(patient_id);
+    }
+    if (verdict) {
+      w.push('t.verdict = ?');
+      a.push(verdict);
+    }
+    if (has_results === true) w.push(`INSTR(t.retrieval_json, '"result_ids":[]') = 0`);
+    if (has_results === false) w.push(`INSTR(t.retrieval_json, '"result_ids":[]') > 0`);
+    if (from != null) {
+      w.push('t.created_at >= ?');
+      a.push(Number(from));
+    }
+    if (to != null) {
+      w.push('t.created_at < ?');
+      a.push(Number(to));
+    }
+    return { where: `WHERE ${w.join(' AND ')}`, args: a };
+  }
+
+  function listRetrievalTraces({ limit = 25, offset = 0, ...filter } = {}) {
+    const { where, args } = traceFilter(filter);
+    const rows = db.all(
+      h,
+      `SELECT t.id, t.session_id, s.patient_id, t.turn_no, t.created_at, t.verdict, t.health, t.latency_ms,
+              t.retrieval_json
+         FROM turns t JOIN sessions s ON s.id = t.session_id
+         ${where}
+        ORDER BY t.created_at DESC, t.turn_no DESC
+        LIMIT ? OFFSET ?`,
+      ...args,
+      limit,
+      offset
+    );
+    return rows.map((r) => {
+      const rj = unjson(r.retrieval_json) ?? {};
+      const ids = Array.isArray(rj.result_ids) ? rj.result_ids : [];
+      return {
+        turn_id: r.id,
+        session_id: r.session_id,
+        patient_id: r.patient_id,
+        turn_no: r.turn_no,
+        at: r.created_at,
+        verdict: rj.verdict ?? r.verdict ?? null,
+        index_snapshot: rj.index_snapshot ?? null,
+        result_count: ids.length,
+        result_ids: ids,
+        health: r.health,
+        latency_ms: r.latency_ms,
+      };
+    });
+  }
+
+  function countRetrievalTraces(filter = {}) {
+    const { where, args } = traceFilter(filter);
+    return (
+      db.one(
+        h,
+        `SELECT COUNT(*) AS n FROM turns t JOIN sessions s ON s.id = t.session_id ${where}`,
+        ...args
+      )?.n ?? 0
+    );
+  }
+
+  function citationFilter({ session_id = null, patient_id = null, from = null, to = null } = {}) {
+    const w = [];
+    const a = [];
+    if (session_id) {
+      w.push('e.session_id = ?');
+      a.push(session_id);
+    }
+    if (patient_id) {
+      w.push('s.patient_id = ?');
+      a.push(patient_id);
+    }
+    if (from != null) {
+      w.push('e.at >= ?');
+      a.push(Number(from));
+    }
+    if (to != null) {
+      w.push('e.at < ?');
+      a.push(Number(to));
+    }
+    return { where: w.length ? `WHERE ${w.join(' AND ')}` : '', args: a };
+  }
+
+  /** 引用记录：`evidence_ledger` 的读取投影；P1 没有 `chunk_id` 列，引用回指一律 not_resolvable。 */
+  function listCitationRecords({ limit = 25, offset = 0, ...filter } = {}) {
+    const { where, args } = citationFilter(filter);
+    return db.all(
+      h,
+      `SELECT e.id, e.session_id, e.turn_id, e.result_id, e.verdict, e.index_snapshot, e.at,
+              t.turn_no, s.patient_id
+         FROM evidence_ledger e
+         JOIN sessions s ON s.id = e.session_id
+         LEFT JOIN turns t ON t.id = e.turn_id
+         ${where}
+        ORDER BY e.at DESC, e.id
+        LIMIT ? OFFSET ?`,
+      ...args,
+      limit,
+      offset
+    );
+  }
+
+  function countCitationRecords(filter = {}) {
+    const { where, args } = citationFilter(filter);
+    return (
+      db.one(h, `SELECT COUNT(*) AS n FROM evidence_ledger e JOIN sessions s ON s.id = e.session_id ${where}`, ...args)
+        ?.n ?? 0
+    );
+  }
+
   return {
     db: h,
     now: clock,
@@ -1508,5 +1973,33 @@ export function createStore(h, { now = Date.now, fault = null } = {}) {
     dropOutboxTurn,
     listUnlandedWrites,
     listOutbox,
+    // 管理后台只读（`M012` §13.3）
+    getPatient,
+    dbHealth,
+    listPatientsDetailed,
+    countPatients,
+    listConditions,
+    listConditionsFor,
+    memoryTotals,
+    listFacts,
+    listReadings,
+    memoryCounts,
+    listSessionsFiltered,
+    countSessionsFiltered,
+    listTurnsPaged,
+    countTurnsOf,
+    listToolCalls,
+    getContextManifest,
+    listAllMemoryAudit,
+    countAllMemoryAudit,
+    listOutboxPaged,
+    countOutbox,
+    dashboardCounts,
+    dashboardVerdicts,
+    listTurnLatencies,
+    listRetrievalTraces,
+    countRetrievalTraces,
+    listCitationRecords,
+    countCitationRecords,
   };
 }

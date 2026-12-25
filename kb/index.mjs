@@ -6,6 +6,7 @@
 
 import { createContext, consistencyCheck } from './ingest.mjs';
 import { createKbApi } from './http.mjs';
+import { createKbAdmin } from './admin.mjs';
 import * as query from './query.mjs';
 import * as ingest from './ingest.mjs';
 import * as db from './db.mjs';
@@ -104,5 +105,7 @@ export function createKb(opts = {}) {
     info: () => ({ file: ctx.h.file, dataDir: ctx.dataDir, model: ctx.config.model, dim: ctx.config.dim }),
     /** 检索能力（惰性初始化）。返回 { lexicon, config, pool, search }。 */
     retrieval,
+    /** 管理后台只读门面（`M012` §13.4）：不外泄裸库句柄。 */
+    admin: createKbAdmin({ h: ctx.h, ctx, retrieval, dataDir: ctx.dataDir }),
   };
 }

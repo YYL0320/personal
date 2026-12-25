@@ -534,12 +534,19 @@ export function listDocs(h) {
     status: d.status,
     tier: d.tier,
     authority: d.authority,
+    origin: d.origin,
+    kind: d.kind,
+    source_path: d.source_path,
+    sha256_original: d.sha256_original,
+    content_hash: d.content_hash,
     conditions: d.conditions,
     chunks: db.countChunks(h, d.doc_id, d.doc_version),
     sections: db.countSections(h, d.doc_id, d.doc_version),
     failed_stage: d.failed_stage,
     failed_reason: d.failed_reason,
     retryable: d.retryable,
+    created_at: d.created_at,
+    registered_at: d.registered_at,
   }));
 }
 

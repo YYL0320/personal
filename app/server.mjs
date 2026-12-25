@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createKb } from '../kb/index.mjs';
 import { createCiter } from '../retrieval/cite.mjs';
 import { createMount } from './mount.mjs';
+import { createAdmin } from './admin/index.mjs';
 import { memoryView } from '../runtime/memory.mjs';
 import { ttsPlan } from '../runtime/warmth.mjs';
 import { loadConfig } from '../runtime/config.mjs';
@@ -37,6 +38,32 @@ const HARNESS_DEV = process.env.HARNESS_DEV === '1';
 const PATIENT_DB = process.env.PATIENT_DB_PATH || join(here, '..', 'data', 'patient.sqlite');
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const isLocalReq = (req) => LOOPBACK.has(req.socket?.remoteAddress ?? '');
+
+// 管理后台（`M012`）：同一 BFF、同一端口；凭据没配只关后台，不拦患者端。
+// store / kb 用惰性 getter：后台请求才打开患者库，登录页与静态资源不产生副作用。
+const STARTED_AT = Date.now();
+let admin = null;
+
+if (!KEY) {
+  console.error('缺少 MIMO_API_KEY。在 app/.env 里写 MIMO_API_KEY=sk-xxx');
+  process.exit(1);
+}
+
+const MODEL = {
+  asr: 'mimo-v2.5-asr',
+  llm: process.env.MIMO_LLM || 'mimo-v2.6-pro-ultraspeed',
+  tts: 'mimo-v2.5-tts',
+};
+
+admin = createAdmin({
+  env: process.env,
+  isLocalReq,
+  store: () => getMount().store,
+  kb: () => kb,
+  models: MODEL,
+  replay: harnessReplay,
+  uptime: () => Date.now() - STARTED_AT,
+});
 
 // 温度档 → TTS 语气（`M011` §6.7.1）：只认人设元数据里的 voice_instruct；
 // 人设起不来或没这个字段时由 `ttsPlan` 回内置 T1，不影响出声。
@@ -779,6 +806,9 @@ const server = createServer(async (req, res) => {
       const handled = await kb.handle(req, res, p);
       if (handled) return;
     }
+
+    // ---------- 管理后台（`M012`：同端口，静态与 /admin/api 都走这里） ----------
+    if (await admin.handle(req, res, p)) return;
 
     // ---------- 静态 ----------
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });

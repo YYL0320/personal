@@ -21,6 +21,8 @@ data/*
 # 依赖与构建
 dist/
 build/
+# 管理后台构建产物（源码与 lockfile 进版本库）
+admin/dist/
 __pycache__/
 *.py[cod]
 .venv/
